@@ -26,8 +26,8 @@ class ASTCDecoder implements IASTCDecoder {
 		var astc = ASTCBitmapData.fromBytes(bytes);
 		// ASTC 纹理是直接创建并塞进位图的，补登记弱引用，
 		// 位图对象被 JS 回收后由 BitmapData.sweepOrphanTextures() 回收纹理
-		if (astc != null)
-			astc.registerOwnTexture();
+		// if (astc != null)
+		// astc.registerOwnTexture();
 		return BitmapData.formData(new OpenFlBitmapData(astc));
 	}
 
