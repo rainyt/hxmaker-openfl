@@ -1,7 +1,5 @@
 package hx.filters;
 
-import hx.core.Hxmaker;
-import hx.core.OpenFlBitmapData;
 import hx.display.BitmapData;
 import hx.display.Image;
 
@@ -16,6 +14,9 @@ class StageBitmapRenderFilter extends RenderFilter {
 
 	public var keep:Bool = false;
 
+	// 归属在初始化时确定，不能通过修改 keep 将借用位图变成自有位图。
+	private var ownsBitmapData:Bool;
+
 	public function new(keep:Bool = false) {
 		this.keep = keep;
 		super();
@@ -24,8 +25,9 @@ class StageBitmapRenderFilter extends RenderFilter {
 	override function init() {
 		super.init();
 		isStageRenderFilter = true;
-		if (keep)
-			bitmapData = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0);
+		ownsBitmapData = keep;
+		if (ownsBitmapData)
+			bitmapData = FilterBitmap.resizeToStage(null);
 		else
 			bitmapData = new StageBitmapData();
 		var image = new Image();
@@ -34,13 +36,17 @@ class StageBitmapRenderFilter extends RenderFilter {
 	}
 
 	override function dispose():Void {
+		if (bitmapData != null) {
+			// 池位图的 dispose 只断开借用，不负责释放池中纹理。
+			bitmapData.dispose();
+			bitmapData = null;
+		}
 		super.dispose();
-		bitmapData.dispose();
 	}
 
 	override function updateStageSize() {
 		super.updateStageSize();
-		if (keep)
-			bitmapData.data = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0).data;
+		if (ownsBitmapData && bitmapData != null)
+			FilterBitmap.resizeToStage(bitmapData);
 	}
 }

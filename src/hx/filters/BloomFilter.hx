@@ -2,9 +2,6 @@ package hx.filters;
 
 import hx.display.Image;
 import hx.display.DisplayObject;
-import hx.core.Hxmaker;
-import hx.core.OpenFlBitmapData;
-import hx.display.BitmapData;
 
 /**
  * 泛光滤镜
@@ -18,13 +15,29 @@ class BloomFilter extends StageBitmapRenderFilter {
 		super.init();
 		// 高光图
 		__thresholdImage = new Image();
-		__thresholdImage.data = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0);
+		FilterBitmap.resizeStageImage(__thresholdImage);
 		__thresholdImage.shader = new hx.shader.ColorThresholdShader(0.8);
 
 		// 泛光图
 		__bloomImage = new Image();
-		__bloomImage.data = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0);
+		FilterBitmap.resizeStageImage(__bloomImage);
 		__bloomImage.shader = new hx.shader.KawaseBloomShader(24);
+	}
+
+	override function updateStageSize() {
+		super.updateStageSize();
+		if (__thresholdImage.data != null)
+			FilterBitmap.resizeStageImage(__thresholdImage);
+		if (__bloomImage.data != null)
+			FilterBitmap.resizeStageImage(__bloomImage);
+	}
+
+	override function dispose():Void {
+		FilterBitmap.releaseImage(__thresholdImage);
+		FilterBitmap.releaseImage(__bloomImage);
+		__thresholdImage.shader = null;
+		__bloomImage.shader = null;
+		super.dispose();
 	}
 
 	override function update(display:DisplayObject, dt:Float) {

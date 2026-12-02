@@ -1,9 +1,5 @@
 package hx.filters;
 
-import hx.display.Quad;
-import hx.core.Hxmaker;
-import hx.core.OpenFlBitmapData;
-import hx.display.BitmapData;
 import hx.core.Render;
 import hx.display.BlendMode;
 import hx.display.Image;
@@ -25,6 +21,35 @@ class LayerFilter extends BlendModeFilter {
 		this.__image = cast this.render;
 		this.render.shader = hx.shader.LayerShader.getInstance();
 		__render = new Render();
+	}
+
+	override function updateStageSize() {
+		super.updateStageSize();
+		var shader = hx.shader.LayerShader.getInstance();
+		if (__alphaImage != null) {
+			BlendModeFilter.clearSampler(shader.uSampler1, __alphaImage);
+			FilterBitmap.resizeStageImage(__alphaImage);
+		}
+		if (__eraseImage != null) {
+			BlendModeFilter.clearSampler(shader.uSampler2, __eraseImage);
+			FilterBitmap.resizeStageImage(__eraseImage);
+		}
+	}
+
+	override function dispose():Void {
+		var shader = hx.shader.LayerShader.getInstance();
+		BlendModeFilter.clearSampler(shader.uSampler1, __alphaImage);
+		BlendModeFilter.clearSampler(shader.uSampler2, __eraseImage);
+		FilterBitmap.releaseImage(__alphaImage);
+		FilterBitmap.releaseImage(__eraseImage);
+		// 父类只能清理滤镜自己的输出，不能处理回退时借用的源对象。
+		render = __image;
+		__alphaImage = __eraseImage = __image = null;
+		if (__render != null) {
+			__render.clear();
+			__render = null;
+		}
+		super.dispose();
 	}
 
 	override function update(display:DisplayObject, dt:Float) {
@@ -64,7 +89,7 @@ class LayerFilter extends BlendModeFilter {
 			if (hasAlpha) {
 				__render.endFill();
 				if (__alphaImage == null) {
-					__alphaImage = new Image(OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0));
+					__alphaImage = new Image(FilterBitmap.resizeToStage(null));
 				}
 				__alphaImage.data.clear();
 				__render.renderToBitmapData(__alphaImage.data);
@@ -86,13 +111,17 @@ class LayerFilter extends BlendModeFilter {
 			if (hasErase) {
 				__render.endFill();
 				if (__eraseImage == null) {
-					__eraseImage = new Image(OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0));
+					__eraseImage = new Image(FilterBitmap.resizeToStage(null));
 				}
 				__eraseImage.data.clear();
 				__render.renderToBitmapData(__eraseImage.data);
 				hx.shader.LayerShader.getInstance().uSampler2.input = __eraseImage.data.data.getTexture();
 			}
 
+			if (!hasAlpha)
+				BlendModeFilter.clearSampler(hx.shader.LayerShader.getInstance().uSampler1, __alphaImage);
+			if (!hasErase)
+				BlendModeFilter.clearSampler(hx.shader.LayerShader.getInstance().uSampler2, __eraseImage);
 			hx.shader.LayerShader.getInstance().applyAlpha(hasAlpha);
 			hx.shader.LayerShader.getInstance().applyErase(hasErase);
 			this.render.__worldAlpha = oldAlpha;

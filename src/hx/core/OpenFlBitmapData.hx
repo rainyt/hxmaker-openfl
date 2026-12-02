@@ -32,6 +32,16 @@ class OpenFlBitmapData implements IBitmapData {
 		return fromBitmapData(new BitmapData(width, height, transparent, fillColor));
 	}
 
+	/** 独占的离屏目标，不会和外部位图共享硬件纹理。 */
+	@:allow(hx.filters)
+	private static function createRenderTarget(width:Int, height:Int):OpenFlBitmapData {
+		var target = new OpenFlBitmapData(new BitmapData(width, height, true, 0x0));
+		target.__ownsRenderTexture = true;
+		return target;
+	}
+
+	private var __ownsRenderTexture:Bool = false;
+
 	private static var __bitmapDataRender:Render;
 
 	public static function getBitmapDataRender():Render {
@@ -98,6 +108,14 @@ class OpenFlBitmapData implements IBitmapData {
 	 * 释放位图数据
 	 */
 	public function dispose():Void {
+		#if !flash
+		// OpenFL 的 BitmapData.dispose 只断开纹理引用；独占目标可以直接释放 GPU 资源。
+		if (__ownsRenderTexture) {
+			var texture = @:privateAccess __root.__texture;
+			if (texture != null)
+				texture.dispose();
+		}
+		#end
 		__root.dispose();
 	}
 }
