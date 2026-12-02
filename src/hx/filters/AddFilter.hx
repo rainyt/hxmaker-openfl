@@ -1,8 +1,6 @@
 package hx.filters;
 
 import hx.display.DisplayObject;
-import hx.core.Hxmaker;
-import hx.core.OpenFlBitmapData;
 import hx.display.Image;
 
 /**
@@ -13,9 +11,21 @@ class AddFilter extends StageBitmapRenderFilter {
 
 	override function init() {
 		super.init();
-		displayImage = new Image(OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0));
+		displayImage = new Image(FilterBitmap.resizeToStage(null));
 		this.render = displayImage;
 		this.render.blendMode = ADD;
+	}
+
+	override function updateStageSize() {
+		super.updateStageSize();
+		if (displayImage != null)
+			FilterBitmap.resizeStageImage(displayImage);
+	}
+
+	override function dispose():Void {
+		FilterBitmap.releaseImage(displayImage);
+		displayImage = null;
+		super.dispose();
 	}
 
 	override function update(display:DisplayObject, dt:Float) {

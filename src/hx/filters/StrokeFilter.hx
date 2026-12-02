@@ -2,7 +2,6 @@ package hx.filters;
 
 import hx.shader.StrokeShader;
 import hx.geom.Matrix;
-import hx.core.OpenFlBitmapData;
 import hx.display.DisplayObject;
 import hx.display.Image;
 
@@ -51,8 +50,6 @@ class StrokeFilter extends DisplayObjectFilter {
 	 */
 	public var fontColor:UInt = 0xffffff;
 
-	private var __textureWidth:Float = 0;
-	private var __textureHeight:Float = 0;
 	private var __offsetX:Float = 0;
 	private var __offsetY:Float = 0;
 
@@ -62,17 +59,21 @@ class StrokeFilter extends DisplayObjectFilter {
 			return;
 		}
 		__dirty = false;
-		// var width = display.width;
-		// var height = display.height;
-		// var rect = display.__getLocalBounds(display.__getRect());
 		var rect = display.getBounds(null);
-		if (rect.width <= 0 || rect.height <= 0) {
+		var width = Std.int(rect.width + strokeSize * 4);
+		var height = Std.int(rect.height + strokeSize * 4);
+		if (rect.width <= 0 || rect.height <= 0 || width <= 0 || height <= 0) {
+			FilterBitmap.releaseImage(image);
+			FilterBitmap.releaseImage(ready);
+			render = null;
 			return;
 		}
 		__offsetX = rect.x;
 		__offsetY = rect.y;
-		image.data = OpenFlBitmapData.fromSize(Std.int(rect.width + strokeSize * 4), Std.int(rect.height + strokeSize * 4), true, 0x0);
-		ready.data = OpenFlBitmapData.fromSize(Std.int(rect.width + strokeSize * 4), Std.int(rect.height + strokeSize * 4), true, 0x0);
+		FilterBitmap.resizeImage(image, width, height);
+		FilterBitmap.resizeImage(ready, width, height);
+		// 复用输入位图时清空上一帧的字形。
+		ready.data.clear();
 		var m = new Matrix();
 		m.translate(strokeSize - rect.x, strokeSize - rect.y);
 		var clone = display.__worldTransform.clone();
@@ -100,6 +101,13 @@ class StrokeFilter extends DisplayObjectFilter {
 		this.render = image;
 
 		this.updateTransform(display);
+	}
+
+	override function dispose():Void {
+		FilterBitmap.releaseImage(image);
+		FilterBitmap.releaseImage(ready);
+		ready.shader = null;
+		super.dispose();
 	}
 
 	override function updateTransform(display:DisplayObject) {
