@@ -108,11 +108,13 @@ class OpenFlBitmapData implements IBitmapData {
 	 */
 	public function dispose():Void {
 		#if !flash
-		// OpenFL 的 BitmapData.dispose 只断开纹理引用；独占目标可以直接释放 GPU 资源。
 		if (__ownsRenderTexture) {
 			var texture = @:privateAccess __root.__texture;
-			if (texture != null)
+			if (texture != null) {
+				// 兼容会自行释放纹理的 OpenFL 版本，避免后续 BitmapData.dispose 重复释放。
+				@:privateAccess __root.__texture = null;
 				texture.dispose();
+			}
 		}
 		#end
 		__root.dispose();
