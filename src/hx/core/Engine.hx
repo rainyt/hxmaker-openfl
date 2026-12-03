@@ -368,7 +368,7 @@ class Engine extends EventDispatcher implements IEngine {
 	 * @param e 事件对象
 	 */
 	private function __onRenderEnterFrameImpl(e:Event):Void {
-		if (render == null)
+		if (renderer == null)
 			return;
 		ContextStats.statsCpuStart();
 		var now = Timer.stamp();
@@ -376,7 +376,8 @@ class Engine extends EventDispatcher implements IEngine {
 		hx.utils.Timer.run(dt);
 		hx.procedure.ProcedureManager.instance.update(dt);
 		__lastTime = now;
-		var __dirty = false;
+		// 即使没有对象置脏，目标倍率变化后也要刷新静态描边缓存。
+		var __dirty = cast(renderer, Render).updateLabelFilterScale();
 		for (stage in stages) {
 			if (!stage.customRender) {
 				stage.onUpdate(dt);
