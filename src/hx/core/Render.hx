@@ -113,6 +113,35 @@ class Render implements IRender {
 
 	private var __highDpi:Bool = true;
 
+	/** 每个逻辑单位对应的目标纹素数，在主渲染器每帧开始时更新。 */
+	@:allow(hx.filters.LabelStrokeFilter)
+	private var __labelFilterScale:Float = 1;
+
+	@:allow(hx.core.Engine)
+	private function updateLabelFilterScale():Bool {
+		var scale = 1.;
+		if (cacheAsBitmap) {
+			// 位图模式真正绘制到的是整屏缓存，此后放大也无法增加细节。
+			scale = highDpi ? 2. : 1.;
+		} else {
+			scale = Math.max(Math.abs(__stage.scaleX), Math.abs(__stage.scaleY));
+			#if !flash
+			var target = __stage.stage;
+			if (target != null) {
+				// OpenFL 的舞台到渲染目标矩阵已包含所需的 DPI，不再乘 window.scale。
+				var m = @:privateAccess target.__displayMatrix;
+				scale *= Math.sqrt(Math.max(m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d));
+			}
+			#end
+		}
+		// 低于 1× 时不额外降采样；静态对象不因倍率未变而重建。
+		scale = Math.isFinite(scale) && scale > 1. ? scale : 1.;
+		if (__labelFilterScale == scale)
+			return false;
+		__labelFilterScale = scale;
+		return true;
+	}
+
 	private function get_highDpi():Bool {
 		return __highDpi;
 	}

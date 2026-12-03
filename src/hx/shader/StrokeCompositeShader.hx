@@ -3,9 +3,11 @@ package hx.shader;
 import hx.shader.StrokeShader.StrokeShaderGLSL;
 import hx.utils.ColorUtils;
 import openfl.display.ShaderParameter;
+import VectorMath.ceil;
 import VectorMath.clamp;
 import VectorMath.length;
 import VectorMath.max;
+import VectorMath.min;
 import VectorMath.vec2;
 
 /** 保留原图颜色的外描边着色器。 */
@@ -21,7 +23,7 @@ class StrokeCompositeShader extends MultiTextureShader {
 		super(new GLSLSource(StrokeShaderGLSL.vertexSource, StrokeCompositeGLSL.fragmentSource));
 	}
 
-	public function configure(width:Int, height:Int, radius:Int, color:UInt):Void {
+	public function configure(width:Int, height:Int, radius:Float, color:UInt):Void {
 		var texelParam:ShaderParameter<Float> = this.data.strokeTexel;
 		texelParam.value = [1. / width, 1. / height];
 		var radiusParam:ShaderParameter<Float> = this.data.strokeRadius;
@@ -44,7 +46,7 @@ private class StrokeCompositeGLSL extends GLSL {
 			var coverage:Float = color.a;
 			if (strokeRadius <= 3.) {
 				// 细描边用像素对齐的圆盘，最外一圈逐渐降低权重。
-				var radius:Int = int(strokeRadius);
+				var radius:Int = int(ceil(strokeRadius));
 				for (y in -3...4) {
 					if (y > radius || coverage >= 1.)
 						break;
@@ -62,11 +64,12 @@ private class StrokeCompositeGLSL extends GLSL {
 					}
 				}
 			} else {
-				// 粗描边用有上限的环形采样，避免采样量随半径平方增长。
+				// 粗描边维持最多 11 圈，高清纹理增大半径时拉开环间距。
+				var stride:Float = max(1., strokeRadius / 11.);
 				for (i in 1...12) {
-					if (float(i) > strokeRadius || coverage >= 1.)
+					if (float(i - 1) * stride >= strokeRadius || coverage >= 1.)
 						break;
-					var axis:Vec2 = strokeTexel * float(i);
+					var axis:Vec2 = strokeTexel * min(float(i) * stride, strokeRadius);
 					var diagonal:Vec2 = axis * 0.70710678;
 					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + vec2(axis.x, 0.)).a);
 					coverage = max(coverage, readColor(gl_openfl_TextureCoordv - vec2(axis.x, 0.)).a);
