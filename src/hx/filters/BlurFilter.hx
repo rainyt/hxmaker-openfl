@@ -3,8 +3,6 @@ package hx.filters;
 import motion.easing.Linear;
 import motion.Actuate;
 import hx.shader.BlurShader;
-import hx.core.Hxmaker;
-import hx.core.OpenFlBitmapData;
 import hx.display.Image;
 import hx.display.DisplayObject;
 import hx.display.Quad;
@@ -51,7 +49,7 @@ class BlurFilter extends StageBitmapRenderFilter {
 
 	override function init() {
 		super.init();
-		blurImage.data = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0);
+		FilterBitmap.resizeStageImage(blurImage);
 		blurImage.shader = BlurShader.getInstance();
 	}
 
@@ -88,6 +86,14 @@ class BlurFilter extends StageBitmapRenderFilter {
 
 	override function updateStageSize() {
 		super.updateStageSize();
-		blurImage.data = OpenFlBitmapData.fromSize(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight), true, 0x0);
+		if (blurImage.data != null)
+			FilterBitmap.resizeStageImage(blurImage);
+	}
+
+	override function dispose():Void {
+		Actuate.stop(this);
+		FilterBitmap.releaseImage(blurImage);
+		blurImage.shader = null;
+		super.dispose();
 	}
 }

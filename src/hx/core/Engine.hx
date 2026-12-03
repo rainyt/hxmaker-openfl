@@ -252,6 +252,8 @@ class Engine extends EventDispatcher implements IEngine {
 	private function __onStageSizeEventImpl(e:Event):Void {
 		scaleFactor = ScaleUtils.mathScale(this.stage.stageWidth, this.stage.stageHeight, __stageWidth, __stageHeight, __lockLandscape);
 		shaderScaleFactor = 1 / scaleFactor;
+		var previousWidth = ____stageWidth;
+		var previousHeight = ____stageHeight;
 		____stageWidth = Std.int(this.stage.stageWidth / scaleFactor);
 		____stageHeight = Std.int(this.stage.stageHeight / scaleFactor);
 
@@ -281,6 +283,8 @@ class Engine extends EventDispatcher implements IEngine {
 					@:privateAccess display.__blendFilter.updateStageSize();
 				return true;
 			});
+			// 旧帧可能仍引用尺寸变更时释放的滤镜目标，必须重建绘制命令。
+			stage.setDirty();
 		}
 		if (__needRotate) {
 			__stageSprite.rotation = 90;
@@ -289,7 +293,8 @@ class Engine extends EventDispatcher implements IEngine {
 			__stageSprite.rotation = 0;
 			__stageSprite.x = 0;
 		}
-		StageBitmapData.disposeAll(true);
+		if (previousWidth != ____stageWidth || previousHeight != ____stageHeight)
+			StageBitmapData.disposeAll(true);
 		render.onStageSizeChange();
 		trace("[HXMAKER] size changed", ____stageWidth, ____stageHeight, "scaleFactor", scaleFactor);
 	}
@@ -363,7 +368,7 @@ class Engine extends EventDispatcher implements IEngine {
 	 * @param e 事件对象
 	 */
 	private function __onRenderEnterFrameImpl(e:Event):Void {
-		if (render == null)
+		if (renderer == null)
 			return;
 		ContextStats.statsCpuStart();
 		var now = Timer.stamp();
@@ -371,7 +376,8 @@ class Engine extends EventDispatcher implements IEngine {
 		hx.utils.Timer.run(dt);
 		hx.procedure.ProcedureManager.instance.update(dt);
 		__lastTime = now;
-		var __dirty = false;
+		// 即使没有对象置脏，目标倍率变化后也要刷新静态描边缓存。
+		var __dirty = cast(renderer, Render).updateLabelFilterScale();
 		for (stage in stages) {
 			if (!stage.customRender) {
 				stage.onUpdate(dt);
@@ -635,6 +641,7 @@ class Engine extends EventDispatcher implements IEngine {
 		__removeStageEvent();
 		// 清空文本渲染队列，避免静态队列继续持有已销毁的文本对象
 		TextFieldQueue.reset();
+		StageBitmapData.disposeAll(true);
 	}
 
 	/**

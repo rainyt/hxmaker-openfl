@@ -1,7 +1,6 @@
 package hx.filters;
 
-import hx.utils.ContextStats;
-import openfl.Lib;
+import hx.core.Hxmaker;
 import hx.core.OpenFlBitmapData;
 import hx.display.IBitmapData;
 import hx.display.BitmapData;
@@ -21,12 +20,12 @@ class StageBitmapData extends BitmapData {
 	 * @param size 
 	 */
 	public static function cacheSize(size:Int):Void {
-		__cacheSize = size;
+		__cacheSize = size < 0 ? 0 : size;
 		// 缓存好了之后，进行一次简易的绘制进行激活
 		var quad = new Quad(10, 10, 0xff0000);
-		for (i in 0...size) {
+		for (i in 0...__cacheSize) {
 			if (__pool[i] == null) {
-				__pool[i] = OpenFlBitmapData.fromSize(Std.int(hx.core.Hxmaker.engine.stageWidth), Std.int(hx.core.Hxmaker.engine.stageHeight), true, 0x0).data;
+				__pool[i] = createRenderTarget();
 				__pool[i].clear();
 				__pool[i].draw(quad, new Matrix());
 			}
@@ -56,37 +55,52 @@ class StageBitmapData extends BitmapData {
 	 * @param dt 时间间隔
 	 */
 	public static function update(dt:Float):Void {
-		__lastUpdateTime += dt;
-		if (ContextStats.blendModeFilterDrawCall > 0)
+		// 舞台未重绘时，上一轮的绘制命令仍可能在取样，不能按帧统计判断闲置。
+		if (__poolIndex > 0) {
 			__lastUpdateTime = 0;
+			return;
+		}
+		__lastUpdateTime += dt;
 		if (__lastUpdateTime > 6) {
 			disposeAll();
 		}
 	}
 
 	/**
-	 * 释放所有位图数据
+	 * 回收闲置池槽位；强制模式同时清除已借用和预缓存的位图
 	 */
 	public static function disposeAll(force:Bool = false):Void {
-		if (__pool.length == 0 || __cacheSize >= __pool.length)
-			return;
-		for (index => bitmapData in __pool) {
-			if (bitmapData != null) {
-				if (force || index >= __cacheSize)
-					bitmapData.dispose();
-			}
+		var keep = force ? 0 : (__cacheSize > __poolIndex ? __cacheSize : __poolIndex);
+		if (force) {
+			resetPool();
+			__lastUpdateTime = 0;
 		}
-		__pool = __pool.slice(0, __cacheSize);
+		if (__pool.length <= keep)
+			return;
+		for (index in keep...__pool.length) {
+			var bitmap = __pool[index];
+			if (bitmap != null)
+				bitmap.dispose();
+		}
+		__pool.resize(keep);
+	}
+
+	private static function createRenderTarget():IBitmapData {
+		return OpenFlBitmapData.createRenderTarget(Std.int(Hxmaker.engine.stageWidth), Std.int(Hxmaker.engine.stageHeight));
 	}
 
 	public function new() {
 		super();
 	}
 
+	/** 只结束借用，底层纹理由纹理池统一释放。 */
+	override public function dispose():Void {
+		data = null;
+	}
+
 	override function clear() {
 		if (__pool[__poolIndex] == null) {
-			__pool[__poolIndex] = OpenFlBitmapData.fromSize(Std.int(hx.core.Hxmaker.engine.stageWidth), Std.int(hx.core.Hxmaker.engine.stageHeight), true, 0x0)
-				.data;
+			__pool[__poolIndex] = createRenderTarget();
 		}
 		this.data = __pool[__poolIndex];
 		__poolIndex++;

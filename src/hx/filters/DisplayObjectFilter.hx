@@ -3,7 +3,6 @@ package hx.filters;
 import hx.geom.Matrix;
 import hx.display.DisplayObject;
 import hx.display.BitmapData;
-import hx.core.OpenFlBitmapData;
 
 /**
  * 显示对象滤镜基类
@@ -20,8 +19,9 @@ class DisplayObjectFilter extends RenderFilter {
 	 */
 	public var translateY:Float = 0;
 
+	/** 创建由调用方负责释放的独占缓存。 */
 	public function createCacheBitmapData(width:Float, height:Float):BitmapData {
-		return OpenFlBitmapData.fromSize(Std.int(width), Std.int(height), true, 0x0);
+		return FilterBitmap.resize(null, Std.int(width), Std.int(height));
 	}
 
 	override function updateTransform(display:DisplayObject) {
