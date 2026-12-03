@@ -7,7 +7,6 @@ import VectorMath.ceil;
 import VectorMath.clamp;
 import VectorMath.length;
 import VectorMath.max;
-import VectorMath.min;
 import VectorMath.vec2;
 
 /** 保留原图颜色的外描边着色器。 */
@@ -44,41 +43,26 @@ private class StrokeCompositeGLSL extends GLSL {
 		super.fragment();
 		if (color.a < 1. && strokeRadius > 0.) {
 			var coverage:Float = color.a;
-			if (strokeRadius <= 3.) {
-				// 细描边用像素对齐的圆盘，最外一圈逐渐降低权重。
-				var radius:Int = int(ceil(strokeRadius));
-				for (y in -3...4) {
-					if (y > radius || coverage >= 1.)
-						break;
-					if (y >= -radius) {
-						for (x in -3...4) {
-							if (x > radius || coverage >= 1.)
-								break;
-							if (x >= -radius && (x != 0 || y != 0)) {
-								var offset:Vec2 = vec2(float(x), float(y));
-								var weight:Float = clamp(strokeRadius + 1. - length(offset), 0., 1.);
-								if (weight > 0.)
-									coverage = max(coverage, readColor(gl_openfl_TextureCoordv + offset * strokeTexel).a * weight);
-							}
+			// 小半径逐纹素采样；更宽的描边仍覆盖整个圆盘，而不是只沿八个方向取样。
+			// 最多检查 15×15 的网格，限制大字号和高 DPI 下的离屏开销。
+			var stride:Float = max(1., strokeRadius / 7.);
+			var edge:Float = strokeRadius + 1.;
+			var span:Int = int(ceil(edge / stride)) - 1;
+			for (y in -7...8) {
+				if (y > span || coverage >= 1.)
+					break;
+				if (y >= -span) {
+					for (x in -7...8) {
+						if (x > span || coverage >= 1.)
+							break;
+						if (x >= -span && (x != 0 || y != 0)) {
+							var offset:Vec2 = vec2(float(x), float(y)) * stride;
+							// 外圈保留一纹素的覆盖率渐变，避免边缘变成硬阶梯。
+							var weight:Float = clamp(edge - length(offset), 0., 1.);
+							if (weight > coverage)
+								coverage = max(coverage, readColor(gl_openfl_TextureCoordv + offset * strokeTexel).a * weight);
 						}
 					}
-				}
-			} else {
-				// 粗描边维持最多 11 圈，高清纹理增大半径时拉开环间距。
-				var stride:Float = max(1., strokeRadius / 11.);
-				for (i in 1...12) {
-					if (float(i - 1) * stride >= strokeRadius || coverage >= 1.)
-						break;
-					var axis:Vec2 = strokeTexel * min(float(i) * stride, strokeRadius);
-					var diagonal:Vec2 = axis * 0.70710678;
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + vec2(axis.x, 0.)).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv - vec2(axis.x, 0.)).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + vec2(0., axis.y)).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv - vec2(0., axis.y)).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + diagonal).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv - diagonal).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + vec2(diagonal.x, -diagonal.y)).a);
-					coverage = max(coverage, readColor(gl_openfl_TextureCoordv + vec2(-diagonal.x, diagonal.y)).a);
 				}
 			}
 			// 扩张覆盖率已经包含原字，只用描边颜色补足新增的覆盖率。
