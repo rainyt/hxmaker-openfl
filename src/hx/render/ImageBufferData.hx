@@ -334,7 +334,14 @@ class ImageBufferData {
 	 * @param image 
 	 */
 	public function draw(image:Image, render:Render):Bool {
-		var texture = image.data.data.getTexture();
+		var bitmapData = image.data;
+		var backend = bitmapData == null ? null : bitmapData.data;
+		// 位图包装可能仍被 Image 引用，但底层已经释放。跳过该图，不触发换批重试。
+		if (backend == null)
+			return true;
+		var texture:BitmapData = backend.getTexture();
+		if (texture == null)
+			return true;
 		var id = mapIds.get(texture);
 		if (id == null && bitmapDatas.length >= MultiTextureShader.supportedMultiTextureUnits) {
 			return false;
@@ -413,8 +420,9 @@ class ImageBufferData {
 
 		// if (isTransformDirty) {
 		// 坐标顶点
-		var tileWidth:Float = image.data.rect != null ? image.data.rect.width : image.data.data.getWidth();
-		var tileHeight:Float = image.data.rect != null ? image.data.rect.height : image.data.data.getHeight();
+		var rect = bitmapData.rect;
+		var tileWidth:Float = rect != null ? rect.width : backend.getWidth();
+		var tileHeight:Float = rect != null ? rect.height : backend.getHeight();
 		var tileTransform = @:privateAccess image.__worldTransform;
 		var x = @:privateAccess tileTransform.__transformX(0, 0);
 		var y = @:privateAccess tileTransform.__transformY(0, 0);
@@ -499,13 +507,13 @@ class ImageBufferData {
 
 		// UVs
 		// if (isUvsDirty) {
-		if (image.data.rect != null) {
-			var imageWidth = image.data.data.getWidth();
-			var imageHeight = image.data.data.getHeight();
-			var uvX = image.data.rect.x / imageWidth;
-			var uvY = image.data.rect.y / imageHeight;
-			var uvW = (image.data.rect.x + image.data.rect.width) / imageWidth;
-			var uvH = (image.data.rect.y + image.data.rect.height) / imageHeight;
+		if (rect != null) {
+			var imageWidth = backend.getWidth();
+			var imageHeight = backend.getHeight();
+			var uvX = rect.x / imageWidth;
+			var uvY = rect.y / imageHeight;
+			var uvW = (rect.x + rect.width) / imageWidth;
+			var uvH = (rect.y + rect.height) / imageHeight;
 			uvtData[dataPerVertex] = (uvX);
 			uvtData[dataPerVertex + 1] = (uvY);
 			uvtData[dataPerVertex + 2] = (uvW);
