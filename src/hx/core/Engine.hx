@@ -431,6 +431,8 @@ class Engine extends EventDispatcher implements IEngine {
 		this.stage.addEventListener(MouseEvent.MOUSE_MOVE, __onMouseEvent);
 		this.stage.addEventListener(MouseEvent.RIGHT_MOUSE_DOWN, __onMouseEvent);
 		this.stage.addEventListener(MouseEvent.RIGHT_MOUSE_UP, __onMouseEvent);
+		this.stage.addEventListener(MouseEvent.MIDDLE_MOUSE_DOWN, __onMouseEvent);
+		this.stage.addEventListener(MouseEvent.MIDDLE_MOUSE_UP, __onMouseEvent);
 		#if (js && html5)
 		__contextMenuElement = this.stage.window.element;
 		if (__contextMenuElement != null)
@@ -452,6 +454,8 @@ class Engine extends EventDispatcher implements IEngine {
 		this.stage.removeEventListener(MouseEvent.MOUSE_MOVE, __onMouseEvent);
 		this.stage.removeEventListener(MouseEvent.RIGHT_MOUSE_DOWN, __onMouseEvent);
 		this.stage.removeEventListener(MouseEvent.RIGHT_MOUSE_UP, __onMouseEvent);
+		this.stage.removeEventListener(MouseEvent.MIDDLE_MOUSE_DOWN, __onMouseEvent);
+		this.stage.removeEventListener(MouseEvent.MIDDLE_MOUSE_UP, __onMouseEvent);
 		#if (js && html5)
 		if (__contextMenuElement != null)
 			__contextMenuElement.removeEventListener("contextmenu", __onNativeContextMenu, true);
