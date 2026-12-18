@@ -11,10 +11,10 @@ class TextureCache3D {
 	private var _gl:WebGLRenderContext;
 	private var _entries:ObjectMap<Texture3D, TextureEntry3D> = new ObjectMap();
 	private var _resident:Array<TextureEntry3D> = [];
-	private var _previous:GLTexture;
+	private var _previous:Array<GLTexture> = [];
 	private var _active:Int;
-	private var _captured:Bool = false;
-	private var _bound:Texture3D;
+	private var _captured:Int = 0;
+	private var _bound:Array<Texture3D> = [];
 	private var _maxSize:Int;
 	public var count(get, never):Int;
 
@@ -27,14 +27,17 @@ class TextureCache3D {
 		return _resident.length;
 	}
 
-	public function bind(texture:Texture3D, frame:Int):Void {
-		if (_bound == texture) return;
-		if (!_captured) {
-			_active = _gl.getParameter(_gl.ACTIVE_TEXTURE);
-			_gl.activeTexture(_gl.TEXTURE0);
-			_previous = _gl.getParameter(_gl.TEXTURE_BINDING_2D);
-			_captured = true;
-		}
+	public function bind(texture:Texture3D, frame:Int, slot:Int = 0):Void {
+		if (slot < _captured && _bound[slot] == texture) return;
+		if (_captured == 0) _active = _gl.getParameter(_gl.ACTIVE_TEXTURE);
+		// 所有批次从槽 0 连续绑定，只对本帧首次使用的槽位查询原生状态。
+		if (slot >= _captured) {
+			while (_captured <= slot) {
+				_gl.activeTexture(_gl.TEXTURE0 + _captured);
+				_previous[_captured] = _gl.getParameter(_gl.TEXTURE_BINDING_2D);
+				_captured++;
+			}
+		} else _gl.activeTexture(_gl.TEXTURE0 + slot);
 		var entry:TextureEntry3D = _entries.get(texture);
 		if (entry == null) {
 			if (texture.width > _maxSize || texture.height > _maxSize) throw "模型贴图超过设备尺寸上限";
@@ -49,7 +52,7 @@ class TextureCache3D {
 			_gl.bindTexture(_gl.TEXTURE_2D, entry.handle);
 			entry.frame = frame;
 		}
-		_bound = texture;
+		_bound[slot] = texture;
 	}
 
 	private function upload(texture:Texture3D):Void {
@@ -87,12 +90,15 @@ class TextureCache3D {
 	}
 
 	public function restore():Void {
-		if (!_captured || _gl.isContextLost()) return;
-		_gl.bindTexture(_gl.TEXTURE_2D, _previous);
+		if (_captured == 0 || _gl.isContextLost()) return;
+		while (_captured > 0) {
+			var slot:Int = --_captured;
+			_gl.activeTexture(_gl.TEXTURE0 + slot);
+			_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
+			_bound[slot] = null;
+			_previous[slot] = null;
+		}
 		_gl.activeTexture(_active);
-		_bound = null;
-		_previous = null;
-		_captured = false;
 	}
 
 	public function retain(texture:Texture3D, frame:Int):Void {

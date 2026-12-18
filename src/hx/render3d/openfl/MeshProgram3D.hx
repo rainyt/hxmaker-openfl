@@ -2,6 +2,7 @@ package hx.render3d.openfl;
 
 import hx.animation3d.Skin3D;
 import hx.material3d.Material3D;
+import hx.render3d.SkinBatch3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLProgram;
 import lime.graphics.opengl.GLShader;
@@ -13,16 +14,23 @@ class MeshProgram3D {
 	private static inline var VERTEX:String = "
 		attribute vec4 aVertex;
 		uniform mat4 uMVP;
-		uniform float uVertexLight;
 		#ifdef GL_ES
 		#define VARYING varying mediump
 		#else
 		#define VARYING varying
 		#endif
+		#ifdef MULTI_TEXTURE
+		attribute vec3 aUV;
+		uniform vec4 uTint[4];
+		VARYING vec3 vUV;
+		VARYING vec3 vTint;
+		#else
+		uniform float uVertexLight;
 		VARYING float vLight;
 		#ifdef TEXTURED
 		attribute vec2 aUV;
 		VARYING vec2 vUV;
+		#endif
 		#endif
 		#ifdef SKIN_COUNT
 		attribute vec4 aJoints;
@@ -30,7 +38,12 @@ class MeshProgram3D {
 		uniform mat4 uSkin[SKIN_COUNT];
 		#endif
 		void main() {
+			#ifdef MULTI_TEXTURE
+			vec4 tint = uTint[int(aUV.z)];
+			vTint = tint.rgb * mix(1.0, aVertex.w, tint.a);
+			#else
 			vLight = mix(1.0, aVertex.w, uVertexLight);
+			#endif
 			#ifdef TEXTURED
 			vUV = aUV;
 			#endif
@@ -47,6 +60,22 @@ class MeshProgram3D {
 		#ifdef GL_ES
 		precision mediump float;
 		#endif
+		#ifdef MULTI_TEXTURE
+		varying vec3 vUV;
+		varying vec3 vTint;
+		uniform sampler2D uTex0;
+		uniform sampler2D uTex1;
+		uniform sampler2D uTex2;
+		uniform sampler2D uTex3;
+		void main() {
+			vec3 rgb;
+			if (vUV.z < 0.5) rgb = texture2D(uTex0, vUV.xy).rgb;
+			else if (vUV.z < 1.5) rgb = texture2D(uTex1, vUV.xy).rgb;
+			else if (vUV.z < 2.5) rgb = texture2D(uTex2, vUV.xy).rgb;
+			else rgb = texture2D(uTex3, vUV.xy).rgb;
+			gl_FragColor = vec4(rgb * vTint, 1.0);
+		}
+		#else
 		varying float vLight;
 		uniform vec4 uColor;
 		#ifdef TEXTURED
@@ -62,7 +91,9 @@ class MeshProgram3D {
 			color *= vec4(texel.rgb, 1.0) * mix(1.0, texel.a, uAlpha.x);
 			#endif
 			gl_FragColor = vec4(color.rgb * vLight, color.a);
-		}";
+		}
+		#endif
+	";
 
 	private var _gl:WebGLRenderContext;
 	private var _program:GLProgram;
@@ -75,13 +106,17 @@ class MeshProgram3D {
 	private var _paletteBuffers:Map<Int, Float32Array> = [];
 	private var _lastSkin:Skin3D;
 	private var _textured:Bool;
+	private var _samplers:Array<GLUniformLocation>;
+	private var _tints:Float32Array;
+	private var _slotCount:Int = 0;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false) {
 		_gl = gl;
 		_textured = textured;
 		_program = gl.createProgram();
 		if (_program == null) throw "无法创建三维着色程序";
 		var prefix:String = textured ? "#define TEXTURED\n" : "";
+		if (multi) prefix += "#define MULTI_TEXTURE\n";
 		try {
 			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + VERTEX);
 			attach(gl.FRAGMENT_SHADER, prefix + FRAGMENT);
@@ -95,9 +130,15 @@ class MeshProgram3D {
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
-			_color = uniform("uColor");
-			_light = uniform("uVertexLight");
-			if (textured) {
+			if (multi) {
+				_color = uniform("uTint[0]");
+				_samplers = [for (i in 0...SkinBatch3D.MAX_SLOTS) uniform("uTex" + i)];
+				_tints = new Float32Array(SkinBatch3D.MAX_SLOTS * 4);
+			} else {
+				_color = uniform("uColor");
+				_light = uniform("uVertexLight");
+			}
+			if (textured && !multi) {
 				_sampler = uniform("uTexture");
 				_alpha = uniform("uAlpha");
 			}
@@ -120,7 +161,7 @@ class MeshProgram3D {
 
 	public function bind():Void {
 		_gl.useProgram(_program);
-		if (_textured) _gl.uniform1i(_sampler, 0);
+		if (_textured && _samplers == null) _gl.uniform1i(_sampler, 0);
 		_lastSkin = null;
 	}
 
@@ -134,6 +175,23 @@ class MeshProgram3D {
 		_gl.uniform4f(_color, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, value.alpha);
 		_gl.uniform1f(_light, value.vertexLighting ? 1 : 0);
 		if (_textured) _gl.uniform3f(_alpha, value.blendTextureAlpha ? 1 : 0, value.alphaCutoff, value.maskFactor);
+	}
+
+	/** 颜色和亮度开关走常量，动态调整材质无需重传顶点。未使用的采样器指向有效的槽 0。 */
+	public function materials(values:Array<Material3D>):Void {
+		if (values.length != _slotCount) {
+			_slotCount = values.length;
+			for (i in 0..._samplers.length) _gl.uniform1i(_samplers[i], i < _slotCount ? i : 0);
+		}
+		var offset:Int = 0;
+		for (value in values) {
+			var color:Int = value.color;
+			_tints[offset++] = ((color >> 16) & 255) / 255;
+			_tints[offset++] = ((color >> 8) & 255) / 255;
+			_tints[offset++] = (color & 255) / 255;
+			_tints[offset++] = value.vertexLighting ? 1 : 0;
+		}
+		_gl.uniform4fv(_color, _tints);
 	}
 
 	public function skin(value:Skin3D):Void {
