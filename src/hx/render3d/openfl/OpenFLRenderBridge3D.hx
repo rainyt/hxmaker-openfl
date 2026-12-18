@@ -1,0 +1,104 @@
+package hx.render3d.openfl;
+
+import lime.graphics.WebGLRenderContext;
+import lime.graphics.opengl.GLBuffer;
+import lime.graphics.opengl.GLProgram;
+import openfl.display.OpenGLRenderer;
+import openfl.display3D.Context3D;
+import openfl.display3D.Context3DCompareMode;
+import openfl.display3D._internal.Context3DState;
+
+/** 只在主舞台回调中使用。集中处理 OpenFL 的状态缓存和原生绑定。 */
+@:access(openfl.display.OpenGLRenderer)
+@:access(openfl.display3D.Context3D)
+@:access(openfl.display3D._internal.Context3DState)
+class OpenFLRenderBridge3D {
+	private var _renderer:OpenGLRenderer;
+	private var _context:Context3D;
+	private var _gl:WebGLRenderContext;
+	private var _input:VertexInput3D;
+	private var _program:GLProgram;
+	private var _arrayBuffer:GLBuffer;
+	private var _depthClear:Float;
+	private var _depthWrite:Bool;
+	private var _compare:Context3DCompareMode;
+	private var _depth:Bool;
+	private var _blend:Bool;
+	private var _stencil:Bool;
+	private var _cull:Bool;
+
+	public var width(get, never):Int;
+	public var height(get, never):Int;
+	public var depthBits(default, null):Int;
+
+	public function new(renderer:OpenGLRenderer) {
+		_renderer = renderer;
+		_context = renderer.__context3D;
+		_gl = renderer.gl;
+		if (!isMainTarget()) throw "三维主场景仅支持主帧缓冲";
+		depthBits = _gl.getParameter(_gl.DEPTH_BITS);
+		if (depthBits <= 0 || !_context.__state.backBufferEnableDepthAndStencil)
+			throw "主帧缓冲没有可用深度，请检查窗口的 depth-buffer 配置";
+		_input = new VertexInput3D(_gl);
+	}
+
+	private inline function get_width():Int {
+		return _renderer.__displayWidth;
+	}
+
+	private inline function get_height():Int {
+		return _renderer.__displayHeight;
+	}
+
+	public inline function isMainTarget():Bool {
+		return _renderer.__defaultRenderTarget == null && _context.__state.renderToTexture == null;
+	}
+
+	/** 回调前 OpenFL 已同步 GL。仅查询直接操作的绑定，其余开关走原有状态缓存。 */
+	public function capture():Void {
+		var state:Context3DState = _context.__contextState;
+		_depth = state.__enableGLDepthTest;
+		_blend = state.__enableGLBlend;
+		_stencil = state.__enableGLStencilTest;
+		_cull = state.__enableGLCullFace;
+		_depthWrite = _context.__state.depthMask;
+		_compare = _context.__state.depthCompareMode;
+		_program = _gl.getParameter(_gl.CURRENT_PROGRAM);
+		_arrayBuffer = _gl.getParameter(_gl.ARRAY_BUFFER_BINDING);
+		_depthClear = _gl.getParameter(_gl.DEPTH_CLEAR_VALUE);
+		_input.capture();
+	}
+
+	public function begin():Void {
+		_renderer.setViewport();
+		_context.__setGLBlend(false);
+		_context.__setGLCullFace(false);
+		_context.__setGLStencilTest(false);
+		_context.__setGLDepthTest(true);
+		_context.setDepthTest(true, LESS);
+		_context.__flushGLDepth();
+		_gl.clearDepth(1);
+		// 保留颜色、模板和 OpenFL 已设置的裁剪范围。
+		_gl.clear(_gl.DEPTH_BUFFER_BIT);
+		_input.bind();
+	}
+
+	public function restore():Void {
+		if (_gl.isContextLost()) return;
+		_input.restore();
+		_gl.bindBuffer(_gl.ARRAY_BUFFER, _arrayBuffer);
+		_gl.useProgram(_program);
+		_gl.clearDepth(_depthClear);
+		_context.setDepthTest(_depthWrite, _compare);
+		_context.__flushGLDepth();
+		_context.__setGLDepthTest(_depth);
+		_context.__setGLStencilTest(_stencil);
+		_context.__setGLCullFace(_cull);
+		_context.__setGLBlend(_blend);
+		// OpenFL 在回调返回后统一调用 setViewport。
+	}
+
+	public function dispose():Void {
+		_input.dispose();
+	}
+}

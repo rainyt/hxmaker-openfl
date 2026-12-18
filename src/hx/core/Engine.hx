@@ -27,13 +27,18 @@ import haxe.Timer;
 import openfl.events.Event;
 import hx.display.Stage;
 import openfl.display.Sprite;
+#if hxmaker_3d
+import hx.display3d.Camera3D;
+import hx.display3d.Scene3D;
+import hx.render3d.openfl.MainRender3DDisplay;
+#end
 
 /**
  * OpenFL引擎上的引擎
  */
 @:access(hx.display.DisplayObjectContainer)
 @:access(hx.display.Stage)
-class Engine extends EventDispatcher implements IEngine {
+class Engine extends EventDispatcher implements IEngine #if hxmaker_3d implements IEngine3D #end {
 	@:noCompletion private var __stageWidth:Float = 0;
 
 	@:noCompletion private var __stageHeight:Float = 0;
@@ -137,6 +142,31 @@ class Engine extends EventDispatcher implements IEngine {
 	}
 
 	private var __stageSprite:Sprite = new Sprite();
+
+	#if hxmaker_3d
+	private var _main3D:MainRender3DDisplay;
+	#if debug
+	/** 调试时区分主窗口重绘与二维批次重建。 */
+	public var batchBuilds2D(default, null):Int = 0;
+	#end
+
+	/** 三维层与二维批次容器同级，二维重建时无需重新挂接。 */
+	public function setScene3D(scene:Scene3D, camera:Camera3D):Void {
+		if (scene == null) {
+			if (_main3D != null) {
+				_main3D.dispose();
+				_main3D = null;
+			}
+			return;
+		}
+		if (scene.isDisposed || camera == null) throw "主场景需要有效的三维场景和相机";
+		if (_main3D == null) {
+			_main3D = new MainRender3DDisplay(stage);
+			__stageSprite.addChildAt(_main3D, 0);
+		}
+		_main3D.bind(scene, camera, __needRotate);
+	}
+	#end
 
 	/**
 	 * 初始化引擎
@@ -296,6 +326,9 @@ class Engine extends EventDispatcher implements IEngine {
 		if (previousWidth != ____stageWidth || previousHeight != ____stageHeight)
 			StageBitmapData.disposeAll(true);
 		render.onStageSizeChange();
+		#if hxmaker_3d
+		if (_main3D != null) _main3D.resizeView(__needRotate);
+		#end
 		trace("[HXMAKER] size changed", ____stageWidth, ____stageHeight, "scaleFactor", scaleFactor);
 	}
 
@@ -376,6 +409,12 @@ class Engine extends EventDispatcher implements IEngine {
 		hx.utils.Timer.run(dt);
 		hx.procedure.ProcedureManager.instance.update(dt);
 		__lastTime = now;
+		#if hxmaker_3d
+		if (_main3D != null) {
+			_main3D.updateScene(dt);
+			if (_main3D != null && _main3D.scene.isDisposed) setScene3D(null, null);
+		}
+		#end
 		// 即使没有对象置脏，目标倍率变化后也要刷新静态描边缓存。
 		var __dirty = cast(renderer, Render).updateLabelFilterScale();
 		for (stage in stages) {
@@ -395,6 +434,9 @@ class Engine extends EventDispatcher implements IEngine {
 		//    所以这里一定早于所有渲染器的清屏，没有已经入队的顶点。
 		TextFieldQueue.prepare();
 		if (__dirty) {
+			#if (hxmaker_3d && debug)
+			batchBuilds2D++;
+			#end
 			renderer.clear();
 			// 渲染遍历期间禁止写文本图集，写入全部由上面的`prepare`在渲染前完成
 			TextFieldQueue.beginRender();
@@ -643,6 +685,9 @@ class Engine extends EventDispatcher implements IEngine {
 	 * 释放引擎
 	 */
 	public function dispose():Void {
+		#if hxmaker_3d
+		setScene3D(null, null);
+		#end
 		for (current in stages)
 			if (current.openedContextMenu != null)
 				current.openedContextMenu.close();
