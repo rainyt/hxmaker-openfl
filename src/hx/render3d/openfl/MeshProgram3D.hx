@@ -1,0 +1,177 @@
+package hx.render3d.openfl;
+
+import hx.animation3d.Skin3D;
+import hx.material3d.Material3D;
+import lime.graphics.WebGLRenderContext;
+import lime.graphics.opengl.GLProgram;
+import lime.graphics.opengl.GLShader;
+import lime.graphics.opengl.GLUniformLocation;
+import lime.utils.Float32Array;
+
+/** 按是否有贴图、是否需要骨骼矩阵生成程序。无贴图路径不会采样。 */
+class MeshProgram3D {
+	private static inline var VERTEX:String = "
+		attribute vec4 aVertex;
+		uniform mat4 uMVP;
+		uniform float uVertexLight;
+		#ifdef GL_ES
+		#define VARYING varying mediump
+		#else
+		#define VARYING varying
+		#endif
+		VARYING float vLight;
+		#ifdef TEXTURED
+		attribute vec2 aUV;
+		VARYING vec2 vUV;
+		#endif
+		#ifdef SKIN_COUNT
+		attribute vec4 aJoints;
+		attribute vec4 aWeights;
+		uniform mat4 uSkin[SKIN_COUNT];
+		#endif
+		void main() {
+			vLight = mix(1.0, aVertex.w, uVertexLight);
+			#ifdef TEXTURED
+			vUV = aUV;
+			#endif
+			vec4 p = vec4(aVertex.xyz, 1.0);
+			#ifdef SKIN_COUNT
+			mat4 skin = uSkin[int(aJoints.x)] * aWeights.x + uSkin[int(aJoints.y)] * aWeights.y
+			          + uSkin[int(aJoints.z)] * aWeights.z + uSkin[int(aJoints.w)] * aWeights.w;
+			p = skin * p;
+			#endif
+			gl_Position = uMVP * p;
+		}";
+
+	private static inline var FRAGMENT:String = "
+		#ifdef GL_ES
+		precision mediump float;
+		#endif
+		varying float vLight;
+		uniform vec4 uColor;
+		#ifdef TEXTURED
+		varying vec2 vUV;
+		uniform sampler2D uTexture;
+		uniform vec3 uAlpha;
+		#endif
+		void main() {
+			vec4 color = uColor;
+			#ifdef TEXTURED
+			vec4 texel = texture2D(uTexture, vUV);
+			if (texel.a * uAlpha.z < uAlpha.y) discard;
+			color *= vec4(texel.rgb, 1.0) * mix(1.0, texel.a, uAlpha.x);
+			#endif
+			gl_FragColor = vec4(color.rgb * vLight, color.a);
+		}";
+
+	private var _gl:WebGLRenderContext;
+	private var _program:GLProgram;
+	private var _matrix:GLUniformLocation;
+	private var _color:GLUniformLocation;
+	private var _light:GLUniformLocation;
+	private var _sampler:GLUniformLocation;
+	private var _alpha:GLUniformLocation;
+	private var _palette:GLUniformLocation;
+	private var _paletteBuffers:Map<Int, Float32Array> = [];
+	private var _lastSkin:Skin3D;
+	private var _textured:Bool;
+
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int) {
+		_gl = gl;
+		_textured = textured;
+		_program = gl.createProgram();
+		if (_program == null) throw "无法创建三维着色程序";
+		var prefix:String = textured ? "#define TEXTURED\n" : "";
+		try {
+			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + VERTEX);
+			attach(gl.FRAGMENT_SHADER, prefix + FRAGMENT);
+			gl.bindAttribLocation(_program, 0, "aVertex");
+			if (textured) gl.bindAttribLocation(_program, 1, "aUV");
+			if (joints > 0) {
+				gl.bindAttribLocation(_program, textured ? 2 : 1, "aJoints");
+				gl.bindAttribLocation(_program, textured ? 3 : 2, "aWeights");
+			}
+			gl.linkProgram(_program);
+			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
+			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
+			_matrix = uniform("uMVP");
+			_color = uniform("uColor");
+			_light = uniform("uVertexLight");
+			if (textured) {
+				_sampler = uniform("uTexture");
+				_alpha = uniform("uAlpha");
+			}
+			if (joints > 0) _palette = uniform("uSkin[0]");
+		} catch (error:Dynamic) {
+			dispose();
+			throw error;
+		}
+	}
+
+	private function uniform(name:String):GLUniformLocation {
+		var value:GLUniformLocation = _gl.getUniformLocation(_program, name);
+		#if lime_webgl
+		if (value == null) throw "三维着色器缺少参数 " + name;
+		#else
+		if (value < 0) throw "三维着色器缺少参数 " + name;
+		#end
+		return value;
+	}
+
+	public function bind():Void {
+		_gl.useProgram(_program);
+		if (_textured) _gl.uniform1i(_sampler, 0);
+		_lastSkin = null;
+	}
+
+	public inline function matrix(value:Float32Array):Void {
+		_gl.uniformMatrix4fv(_matrix, false, value);
+	}
+
+	public function material(value:Material3D):Void {
+		var scale:Float = value.alpha / 255;
+		var color:Int = value.color;
+		_gl.uniform4f(_color, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, value.alpha);
+		_gl.uniform1f(_light, value.vertexLighting ? 1 : 0);
+		if (_textured) _gl.uniform3f(_alpha, value.blendTextureAlpha ? 1 : 0, value.alphaCutoff, value.maskFactor);
+	}
+
+	public function skin(value:Skin3D):Void {
+		if (_lastSkin == value) return;
+		var size:Int = value.matrices.length * 16;
+		var values:Float32Array = _paletteBuffers.get(size);
+		if (values == null) {
+			values = new Float32Array(size);
+			_paletteBuffers.set(size, values);
+		}
+		var offset:Int = 0;
+		for (m in value.matrices) {
+			for (i in 0...16) values[offset++] = m.rawData[i];
+		}
+		_gl.uniformMatrix4fv(_palette, false, values);
+		_lastSkin = value;
+	}
+
+	private function attach(type:Int, source:String):Void {
+		var shader:GLShader = _gl.createShader(type);
+		if (shader == null) throw "无法创建三维着色器";
+		try {
+			_gl.shaderSource(shader, source);
+			_gl.compileShader(shader);
+			var compiled:Dynamic = _gl.getShaderParameter(shader, _gl.COMPILE_STATUS);
+			if (compiled == false || compiled == 0)
+				throw "三维着色器编译失败：" + _gl.getShaderInfoLog(shader);
+			_gl.attachShader(_program, shader);
+		} catch (error:Dynamic) {
+			_gl.deleteShader(shader);
+			throw error;
+		}
+		// 已挂接的着色器会随程序释放。
+		_gl.deleteShader(shader);
+	}
+
+	public function dispose():Void {
+		_gl.deleteProgram(_program);
+		_lastSkin = null;
+	}
+}

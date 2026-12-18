@@ -106,6 +106,10 @@ class OpenFLRenderBridge3D {
 		_context.__flushGLBlend();
 	}
 
+	public inline function layout(count:Int):Void {
+		_input.layout(count);
+	}
+
 	public function restore():Void {
 		if (_gl.isContextLost()) return;
 		if (_transparent) {

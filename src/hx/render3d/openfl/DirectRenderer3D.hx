@@ -10,50 +10,26 @@ import hx.material3d.Material3D;
 import hx.render3d.RenderQueue3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
-import lime.graphics.opengl.GLProgram;
-import lime.graphics.opengl.GLShader;
-import lime.graphics.opengl.GLUniformLocation;
+import hx.animation3d.SkinBinding3D;
 import lime.utils.Float32Array;
 import openfl.display.OpenGLRenderer;
 
 /** 主帧缓冲前向绘制，两个队列共享着色器和矩阵暂存区。 */
 class DirectRenderer3D {
-	private static inline var VERTEX:String = "
-		attribute vec4 aVertex;
-		uniform mat4 uMVP;
-		uniform float uVertexLight;
-		#ifdef GL_ES
-		varying mediump float vLight;
-		#else
-		varying float vLight;
-		#endif
-		void main() {
-			vLight = mix(1.0, aVertex.w, uVertexLight);
-			gl_Position = uMVP * vec4(aVertex.xyz, 1.0);
-		}";
-
-	private static inline var FRAGMENT:String = "
-		#ifdef GL_ES
-		precision mediump float;
-		#endif
-		varying float vLight;
-		uniform vec4 uColor;
-		void main() {
-			gl_FragColor = vec4(uColor.rgb * vLight, uColor.a);
-		}";
-
 	private var _gl:WebGLRenderContext;
 	private var _bridge:OpenFLRenderBridge3D;
-	private var _program:GLProgram;
-	private var _matrixLocation:GLUniformLocation;
-	private var _colorLocation:GLUniformLocation;
-	private var _lightLocation:GLUniformLocation;
+	private var _textures:TextureCache3D;
+	private var _programs:Array<MeshProgram3D> = [null, null, null, null];
+	private var _current:MeshProgram3D;
+	private var _jointLimit:Int;
+	private var _gpuDraws:Int;
+	private var _cpuDraws:Int;
 	private var _queue:RenderQueue3D = new RenderQueue3D();
 	private var _material:Material3D;
 	private var _viewProjection:Matrix3D = new Matrix3D();
 	private var _mvp:Matrix3D = new Matrix3D();
 	private var _values:Float32Array = new Float32Array(16);
-	private var _buffers:ObjectMap<Geometry3D, GeometryBuffer3D> = new ObjectMap();
+	private var _buffers:ObjectMap<{}, GeometryBuffer3D> = new ObjectMap();
 	private var _resident:Array<GeometryBuffer3D> = [];
 	private var _bound:GeometryBuffer3D;
 	private var _calls:Int;
@@ -63,6 +39,9 @@ class DirectRenderer3D {
 	public function new(renderer:OpenGLRenderer) {
 		_gl = renderer.gl;
 		_bridge = new OpenFLRenderBridge3D(renderer);
+		_textures = new TextureCache3D(_gl);
+		var vectors:Int = _gl.getParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS);
+		_jointLimit = Std.int(Math.min(64, Math.max(0, (vectors - 8) / 4)));
 	}
 
 	public function render(scene:Scene3D, camera:Camera3D, clockwise:Bool):Void {
@@ -71,74 +50,146 @@ class DirectRenderer3D {
 		if (width <= 0 || height <= 0 || !_bridge.isMainTarget()) return;
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
 		_queue.collect(scene.root, _viewProjection);
-		_calls = _triangles = 0;
+		_calls = _triangles = _gpuDraws = _cpuDraws = 0;
+		_current = null;
 		_bound = null;
 		_material = null;
 		_frame++;
 		if (_queue.opaque.length + _queue.transparent.length > 0) submit();
 		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
 		for (mesh in _queue.culled) {
-			var buffer:GeometryBuffer3D = _buffers.get(mesh.geometry);
+			if (mesh.material.texture != null) _textures.retain(mesh.material.texture, _frame);
+			var key:{} = mesh.geometry;
+			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
+			var buffer:GeometryBuffer3D = _buffers.get(key);
 			if (buffer != null) buffer.lastFrame = _frame;
 		}
 		collectUnused();
-		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length);
+		_textures.collect(_frame);
+		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length, _textures.count, _gpuDraws, _cpuDraws);
 	}
 
 	private function submit():Void {
-		if (_program == null) createProgram();
 		_bridge.capture();
 		try {
 			_bridge.begin();
-			_gl.useProgram(_program);
 			for (mesh in _queue.opaque) drawMesh(mesh);
 			if (_queue.transparent.length > 0) {
 				_bridge.beginTransparent();
 				for (mesh in _queue.transparent) drawMesh(mesh);
 			}
 		} catch (error:Dynamic) {
+			_textures.restore();
 			_bridge.restore();
 			throw error;
 		}
+		_textures.restore();
 		_bridge.restore();
+	}
+
+	private inline function canSkin(binding:SkinBinding3D):Bool {
+		return binding.skin.gpuEnabled && binding.skin.matrices.length <= _jointLimit;
 	}
 
 	private function drawMesh(mesh:Mesh3D):Void {
 		var geometry:Geometry3D = mesh.geometry;
-		var buffer:GeometryBuffer3D = _buffers.get(geometry);
-		if (buffer == null) buffer = upload(geometry);
+		var binding:SkinBinding3D = mesh.skinBinding;
+		var gpu:Bool = binding != null && canSkin(binding);
+		var textured:Bool = mesh.material.texture != null && geometry.uvs != null;
+		var variant:Int = (textured ? 1 : 0) + (gpu ? 2 : 0);
+		var program:MeshProgram3D = _programs[variant];
+		if (program == null) {
+			try {
+				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0);
+				_programs[variant] = program;
+			} catch (error:Dynamic) {
+				if (!gpu) throw error;
+				// 某些驱动虽报告足够的 uniform 数量，却不允许矩阵数组动态索引。
+				trace("[hxmaker] 骨骼着色器不可用，回退 CPU 蒙皮：" + error);
+				_jointLimit = 0;
+				drawMesh(mesh);
+				return;
+			}
+		}
+		if (_current != program) {
+			program.bind();
+			_current = program;
+			_bound = null;
+			_material = null;
+			_bridge.layout(1 + (textured ? 1 : 0) + (gpu ? 2 : 0));
+		}
+		var cpu:SkinBinding3D = null;
+		var key:{} = geometry;
+		if (gpu) {
+			program.skin(binding.skin);
+			_gpuDraws++;
+		} else if (binding != null) {
+			key = cpu = binding;
+			_cpuDraws++;
+		}
+		var buffer:GeometryBuffer3D = _buffers.get(key);
+		if (buffer == null) buffer = upload(key, geometry, cpu);
 		else if (_bound != buffer) _gl.bindBuffer(_gl.ARRAY_BUFFER, buffer.handle);
 		if (_bound != buffer) {
 			_bound = buffer;
 			buffer.lastFrame = _frame;
-			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, 16, 0);
+			var stride:Int = buffer.stride * 4;
+			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, stride, 0);
+			if (textured) _gl.vertexAttribPointer(1, 2, _gl.FLOAT, false, stride, 16);
+			if (gpu) {
+				_gl.vertexAttribPointer(textured ? 2 : 1, 4, _gl.FLOAT, false, stride, stride - 32);
+				_gl.vertexAttribPointer(textured ? 3 : 2, 4, _gl.FLOAT, false, stride, stride - 16);
+			}
+		}
+		if (cpu != null && buffer.version != cpu.skin.version) {
+			var vertices:Array<Float> = cpu.vertices();
+			for (i in 0...geometry.vertexCount) {
+				var dst:Int = i * buffer.stride;
+				var src:Int = i * 4;
+				for (j in 0...3) buffer.dynamicData[dst + j] = vertices[src + j];
+			}
+			_gl.bufferSubData(_gl.ARRAY_BUFFER, 0, buffer.dynamicData);
+			buffer.version = cpu.skin.version;
 		}
 		_mvp.copyRawDataFrom(mesh.updateWorld().rawData);
 		_mvp.append(_viewProjection);
 		for (i in 0...16) _values[i] = _mvp.rawData[i];
-		_gl.uniformMatrix4fv(_matrixLocation, false, _values);
+		program.matrix(_values);
 		if (_material != mesh.material) {
 			_material = mesh.material;
-			var color:Int = _material.color;
-			var scale:Float = _material.alpha / 255;
-			_gl.uniform4f(_colorLocation, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, _material.alpha);
-			_gl.uniform1f(_lightLocation, _material.vertexLighting ? 1 : 0);
+			program.material(_material);
+			if (textured) _textures.bind(_material.texture, _frame);
 		}
 		_gl.drawArrays(_gl.TRIANGLES, 0, geometry.vertexCount);
 		_calls++;
 		_triangles += Std.int(geometry.vertexCount / 3);
 	}
 
-	private function upload(geometry:Geometry3D):GeometryBuffer3D {
-		var values:Float32Array = new Float32Array(geometry.vertexCount * 4);
-		for (i in 0...values.length) values[i] = geometry.getValue(i);
+	private function upload(key:{}, geometry:Geometry3D, cpu:SkinBinding3D):GeometryBuffer3D {
+		var uv:Array<Float> = geometry.uvs;
+		var weights:Array<Float> = cpu == null ? geometry.influences : null;
+		var stride:Int = 4 + (uv == null ? 0 : 2) + (weights == null ? 0 : 8);
+		var vertices:Array<Float> = cpu == null ? geometry.getVertexData() : cpu.vertices();
+		var values:Float32Array = new Float32Array(geometry.vertexCount * stride);
+		var offset:Int = 0;
+		for (i in 0...geometry.vertexCount) {
+			for (j in 0...4) values[offset++] = vertices[i * 4 + j];
+			if (uv != null) {
+				values[offset++] = uv[i * 2];
+				values[offset++] = uv[i * 2 + 1];
+			}
+			if (weights != null) for (j in 0...8) values[offset++] = weights[i * 8 + j];
+		}
 		var handle:GLBuffer = _gl.createBuffer();
 		if (handle == null) throw "无法创建三维顶点缓冲";
-		var buffer:GeometryBuffer3D = {geometry: geometry, handle: handle, lastFrame: _frame};
+		var buffer:GeometryBuffer3D = {
+			key: key, handle: handle, lastFrame: _frame, stride: stride,
+			dynamicData: cpu == null ? null : values, version: cpu == null ? -1 : cpu.skin.version
+		};
 		_resident.push(buffer);
-		_buffers.set(geometry, buffer);
+		_buffers.set(key, buffer);
 		_gl.bindBuffer(_gl.ARRAY_BUFFER, handle);
-		_gl.bufferData(_gl.ARRAY_BUFFER, values, _gl.STATIC_DRAW);
+		_gl.bufferData(_gl.ARRAY_BUFFER, values, cpu == null ? _gl.STATIC_DRAW : _gl.DYNAMIC_DRAW);
 		return buffer;
 	}
 
@@ -149,57 +200,21 @@ class DirectRenderer3D {
 			var buffer:GeometryBuffer3D = _resident[--i];
 			if (buffer.lastFrame == _frame) continue;
 			_gl.deleteBuffer(buffer.handle);
-			_buffers.remove(buffer.geometry);
+			_buffers.remove(buffer.key);
 			var last:GeometryBuffer3D = _resident.pop();
 			if (i < _resident.length) _resident[i] = last;
 		}
-	}
-
-	private function attach(type:Int, source:String):Void {
-		var shader:GLShader = _gl.createShader(type);
-		if (shader == null) throw "无法创建三维着色器";
-		try {
-			_gl.shaderSource(shader, source);
-			_gl.compileShader(shader);
-			var compiled:Dynamic = _gl.getShaderParameter(shader, _gl.COMPILE_STATUS);
-			if (compiled == false || compiled == 0)
-				throw "三维着色器编译失败：" + _gl.getShaderInfoLog(shader);
-			_gl.attachShader(_program, shader);
-		} catch (error:Dynamic) {
-			_gl.deleteShader(shader);
-			throw error;
-		}
-		// 已挂接的着色器会随程序释放。
-		_gl.deleteShader(shader);
-	}
-
-	private function createProgram():Void {
-		_program = _gl.createProgram();
-		if (_program == null) throw "无法创建三维着色程序";
-		attach(_gl.VERTEX_SHADER, VERTEX);
-		attach(_gl.FRAGMENT_SHADER, FRAGMENT);
-		_gl.bindAttribLocation(_program, 0, "aVertex");
-		_gl.linkProgram(_program);
-		var linked:Dynamic = _gl.getProgramParameter(_program, _gl.LINK_STATUS);
-		if (linked == false || linked == 0)
-			throw "三维着色程序链接失败：" + _gl.getProgramInfoLog(_program);
-		_matrixLocation = _gl.getUniformLocation(_program, "uMVP");
-		_colorLocation = _gl.getUniformLocation(_program, "uColor");
-		_lightLocation = _gl.getUniformLocation(_program, "uVertexLight");
-		#if lime_webgl
-		if (_matrixLocation == null || _colorLocation == null || _lightLocation == null) throw "未找到三维着色器参数";
-		#else
-		if (_matrixLocation < 0 || _colorLocation < 0 || _lightLocation < 0) throw "未找到三维着色器参数";
-		#end
 	}
 
 	public function dispose():Void {
 		if (!_gl.isContextLost()) {
 			_bridge.dispose();
 			for (buffer in _resident) _gl.deleteBuffer(buffer.handle);
-			if (_program != null) _gl.deleteProgram(_program);
+			_textures.collect(-1);
+			for (program in _programs) if (program != null) program.dispose();
 		}
-		_program = null;
+		_current = null;
+		_programs.resize(0);
 		_bound = null;
 		_resident.resize(0);
 		_buffers.clear();
@@ -207,7 +222,10 @@ class DirectRenderer3D {
 }
 
 private typedef GeometryBuffer3D = {
-	var geometry:Geometry3D;
+	var key:{};
+	var stride:Int;
+	var dynamicData:Float32Array;
+	var version:Int;
 	var handle:GLBuffer;
 	var lastFrame:Int;
 }

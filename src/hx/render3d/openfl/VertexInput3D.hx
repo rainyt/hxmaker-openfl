@@ -6,24 +6,16 @@ import lime.graphics.opengl.GLBuffer;
 import lime.graphics.opengl.GLVertexArrayObject;
 import lime.graphics.opengl.ext.OES_vertex_array_object;
 
-/** 优先隔离顶点数组。老设备只保存本阶段唯一使用的属性 0。 */
+/** 优先隔离顶点数组。老设备按本帧用到的属性数量保存状态。 */
 class VertexInput3D {
 	private var _gl:WebGLRenderContext;
 	private var _api:WebGL2RenderContext;
 	private var _ext:OES_vertex_array_object;
 	private var _vao:GLVertexArrayObject;
 	private var _previous:GLVertexArrayObject;
-	private var _buffer:GLBuffer;
-	private var _enabled:Bool;
-	private var _size:Int;
-	private var _type:Int;
-	private var _normalized:Bool;
-	private var _stride:Int;
-	#if lime_webgl
-	private var _offset:Int;
-	#else
-	private var _offset:lime.utils.DataPointer;
-	#end
+	private var _attributes:Array<AttributeState3D> = [];
+	private var _captured:Int = 0;
+	private var _enabledCount:Int = 0;
 
 	public function new(gl:WebGLRenderContext) {
 		_gl = gl;
@@ -52,24 +44,20 @@ class VertexInput3D {
 			#end
 			return;
 		}
-		#if (lime_opengl || lime_opengles)
-		var bufferId:Int = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
-		_buffer = bufferId;
-		_enabled = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_ENABLED) != 0;
-		#else
-		_buffer = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
-		_enabled = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_ENABLED);
-		#end
-		if (_buffer == null) return;
-		_size = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_SIZE);
-		_type = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_TYPE);
-		#if (lime_opengl || lime_opengles)
-		_normalized = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_NORMALIZED) != 0;
-		#else
-		_normalized = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_NORMALIZED);
-		#end
-		_stride = _gl.getVertexAttrib(0, _gl.VERTEX_ATTRIB_ARRAY_STRIDE);
-		_offset = _gl.getVertexAttribOffset(0, _gl.VERTEX_ATTRIB_ARRAY_POINTER);
+		_captured = 0;
+	}
+
+	/** 仅在无独立顶点数组的设备上按需保护新增属性。 */
+	public function layout(count:Int):Void {
+		if (_vao == null) {
+			while (_captured < count) {
+				if (_captured == _attributes.length) _attributes.push(new AttributeState3D());
+				_attributes[_captured].capture(_gl, _captured);
+				_captured++;
+			}
+		}
+		while (_enabledCount < count) _gl.enableVertexAttribArray(_enabledCount++);
+		while (_enabledCount > count) _gl.disableVertexAttribArray(--_enabledCount);
 	}
 
 	private inline function bindArray(value:GLVertexArrayObject):Void {
@@ -79,7 +67,7 @@ class VertexInput3D {
 
 	public function bind():Void {
 		if (_vao != null) bindArray(_vao);
-		_gl.enableVertexAttribArray(0);
+		if (_vao == null) _enabledCount = 0;
 	}
 
 	public function restore():Void {
@@ -87,11 +75,7 @@ class VertexInput3D {
 			bindArray(_previous);
 			return;
 		}
-		if (_buffer != null) {
-			_gl.bindBuffer(_gl.ARRAY_BUFFER, _buffer);
-			_gl.vertexAttribPointer(0, _size, _type, _normalized, _stride, _offset);
-		}
-		if (!_enabled) _gl.disableVertexAttribArray(0);
+		for (i in 0..._captured) _attributes[i].restore(_gl, i);
 	}
 
 	public function dispose():Void {
@@ -99,5 +83,51 @@ class VertexInput3D {
 		if (_ext != null) _ext.deleteVertexArrayOES(_vao);
 		else _api.deleteVertexArray(_vao);
 		_vao = null;
+	}
+}
+
+private class AttributeState3D {
+	private var _buffer:GLBuffer;
+	private var _enabled:Bool;
+	private var _size:Int;
+	private var _type:Int;
+	private var _normalized:Bool;
+	private var _stride:Int;
+	#if lime_webgl
+	private var _offset:Int;
+	#else
+	private var _offset:lime.utils.DataPointer;
+	#end
+
+	public function new() {}
+
+	public function capture(_gl:WebGLRenderContext, index:Int):Void {
+		#if (lime_opengl || lime_opengles)
+		var bufferId:Int = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+		_buffer = bufferId;
+		_enabled = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_ENABLED) != 0;
+		#else
+		_buffer = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+		_enabled = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_ENABLED);
+		#end
+		if (_buffer == null) return;
+		_size = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_SIZE);
+		_type = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_TYPE);
+		#if (lime_opengl || lime_opengles)
+		_normalized = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_NORMALIZED) != 0;
+		#else
+		_normalized = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_NORMALIZED);
+		#end
+		_stride = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_STRIDE);
+		_offset = _gl.getVertexAttribOffset(index, _gl.VERTEX_ATTRIB_ARRAY_POINTER);
+	}
+
+	public function restore(_gl:WebGLRenderContext, index:Int):Void {
+		if (_buffer != null) {
+			_gl.bindBuffer(_gl.ARRAY_BUFFER, _buffer);
+			_gl.vertexAttribPointer(index, _size, _type, _normalized, _stride, _offset);
+		}
+		if (_enabled) _gl.enableVertexAttribArray(index);
+		else _gl.disableVertexAttribArray(index);
 	}
 }
