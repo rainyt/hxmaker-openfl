@@ -3,10 +3,11 @@ package hx.render3d.openfl;
 import haxe.ds.ObjectMap;
 import hx.display3d.Camera3D;
 import hx.display3d.Mesh3D;
-import hx.display3d.Node3D;
 import hx.display3d.Scene3D;
 import hx.geom.Matrix3D;
 import hx.geometry3d.Geometry3D;
+import hx.material3d.Material3D;
+import hx.render3d.RenderQueue3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import lime.graphics.opengl.GLProgram;
@@ -15,18 +16,19 @@ import lime.graphics.opengl.GLUniformLocation;
 import lime.utils.Float32Array;
 import openfl.display.OpenGLRenderer;
 
-/** 主帧缓冲上的不透明前向绘制。所有网格共享着色器和矩阵暂存区。 */
+/** 主帧缓冲前向绘制，两个队列共享着色器和矩阵暂存区。 */
 class DirectRenderer3D {
 	private static inline var VERTEX:String = "
 		attribute vec4 aVertex;
 		uniform mat4 uMVP;
+		uniform float uVertexLight;
 		#ifdef GL_ES
 		varying mediump float vLight;
 		#else
 		varying float vLight;
 		#endif
 		void main() {
-			vLight = aVertex.w;
+			vLight = mix(1.0, aVertex.w, uVertexLight);
 			gl_Position = uMVP * vec4(aVertex.xyz, 1.0);
 		}";
 
@@ -35,9 +37,9 @@ class DirectRenderer3D {
 		precision mediump float;
 		#endif
 		varying float vLight;
-		uniform vec3 uColor;
+		uniform vec4 uColor;
 		void main() {
-			gl_FragColor = vec4(uColor * vLight, 1.0);
+			gl_FragColor = vec4(uColor.rgb * vLight, uColor.a);
 		}";
 
 	private var _gl:WebGLRenderContext;
@@ -45,6 +47,9 @@ class DirectRenderer3D {
 	private var _program:GLProgram;
 	private var _matrixLocation:GLUniformLocation;
 	private var _colorLocation:GLUniformLocation;
+	private var _lightLocation:GLUniformLocation;
+	private var _queue:RenderQueue3D = new RenderQueue3D();
+	private var _material:Material3D;
 	private var _viewProjection:Matrix3D = new Matrix3D();
 	private var _mvp:Matrix3D = new Matrix3D();
 	private var _values:Float32Array = new Float32Array(16);
@@ -65,32 +70,40 @@ class DirectRenderer3D {
 		var height:Int = _bridge.height;
 		if (width <= 0 || height <= 0 || !_bridge.isMainTarget()) return;
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
-		if (_program == null) createProgram();
+		_queue.collect(scene.root, _viewProjection);
 		_calls = _triangles = 0;
 		_bound = null;
+		_material = null;
 		_frame++;
+		if (_queue.opaque.length + _queue.transparent.length > 0) submit();
+		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
+		for (mesh in _queue.culled) {
+			var buffer:GeometryBuffer3D = _buffers.get(mesh.geometry);
+			if (buffer != null) buffer.lastFrame = _frame;
+		}
+		collectUnused();
+		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length);
+	}
+
+	private function submit():Void {
+		if (_program == null) createProgram();
 		_bridge.capture();
 		try {
 			_bridge.begin();
 			_gl.useProgram(_program);
-			drawNode(scene.root);
+			for (mesh in _queue.opaque) drawMesh(mesh);
+			if (_queue.transparent.length > 0) {
+				_bridge.beginTransparent();
+				for (mesh in _queue.transparent) drawMesh(mesh);
+			}
 		} catch (error:Dynamic) {
 			_bridge.restore();
 			throw error;
 		}
 		_bridge.restore();
-		collectUnused();
-		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits);
 	}
 
-	private function drawNode(node:Node3D):Void {
-		if (!node.visible) return;
-		var world:Matrix3D = node.updateWorld();
-		if (node is Mesh3D) drawMesh(cast node, world);
-		for (i in 0...node.numChildren) drawNode(node.getChildAt(i));
-	}
-
-	private function drawMesh(mesh:Mesh3D, world:Matrix3D):Void {
+	private function drawMesh(mesh:Mesh3D):Void {
 		var geometry:Geometry3D = mesh.geometry;
 		var buffer:GeometryBuffer3D = _buffers.get(geometry);
 		if (buffer == null) buffer = upload(geometry);
@@ -100,12 +113,17 @@ class DirectRenderer3D {
 			buffer.lastFrame = _frame;
 			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, 16, 0);
 		}
-		_mvp.copyRawDataFrom(world.rawData);
+		_mvp.copyRawDataFrom(mesh.updateWorld().rawData);
 		_mvp.append(_viewProjection);
 		for (i in 0...16) _values[i] = _mvp.rawData[i];
 		_gl.uniformMatrix4fv(_matrixLocation, false, _values);
-		var color:Int = mesh.color;
-		_gl.uniform3f(_colorLocation, ((color >> 16) & 255) / 255, ((color >> 8) & 255) / 255, (color & 255) / 255);
+		if (_material != mesh.material) {
+			_material = mesh.material;
+			var color:Int = _material.color;
+			var scale:Float = _material.alpha / 255;
+			_gl.uniform4f(_colorLocation, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, _material.alpha);
+			_gl.uniform1f(_lightLocation, _material.vertexLighting ? 1 : 0);
+		}
 		_gl.drawArrays(_gl.TRIANGLES, 0, geometry.vertexCount);
 		_calls++;
 		_triangles += Std.int(geometry.vertexCount / 3);
@@ -167,10 +185,11 @@ class DirectRenderer3D {
 			throw "三维着色程序链接失败：" + _gl.getProgramInfoLog(_program);
 		_matrixLocation = _gl.getUniformLocation(_program, "uMVP");
 		_colorLocation = _gl.getUniformLocation(_program, "uColor");
+		_lightLocation = _gl.getUniformLocation(_program, "uVertexLight");
 		#if lime_webgl
-		if (_matrixLocation == null || _colorLocation == null) throw "未找到三维着色器参数";
+		if (_matrixLocation == null || _colorLocation == null || _lightLocation == null) throw "未找到三维着色器参数";
 		#else
-		if (_matrixLocation < 0 || _colorLocation < 0) throw "未找到三维着色器参数";
+		if (_matrixLocation < 0 || _colorLocation < 0 || _lightLocation < 0) throw "未找到三维着色器参数";
 		#end
 	}
 

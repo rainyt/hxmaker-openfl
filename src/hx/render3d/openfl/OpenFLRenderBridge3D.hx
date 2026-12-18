@@ -5,6 +5,7 @@ import lime.graphics.opengl.GLBuffer;
 import lime.graphics.opengl.GLProgram;
 import openfl.display.OpenGLRenderer;
 import openfl.display3D.Context3D;
+import openfl.display3D.Context3DBlendFactor;
 import openfl.display3D.Context3DCompareMode;
 import openfl.display3D._internal.Context3DState;
 
@@ -26,6 +27,12 @@ class OpenFLRenderBridge3D {
 	private var _blend:Bool;
 	private var _stencil:Bool;
 	private var _cull:Bool;
+	private var _transparent:Bool = false;
+	private var _srcRGB:Context3DBlendFactor;
+	private var _dstRGB:Context3DBlendFactor;
+	private var _srcAlpha:Context3DBlendFactor;
+	private var _dstAlpha:Context3DBlendFactor;
+	private var _equation:Int;
 
 	public var width(get, never):Int;
 	public var height(get, never):Int;
@@ -83,8 +90,30 @@ class OpenFLRenderBridge3D {
 		_input.bind();
 	}
 
+	/** 透明队列使用预乘颜色，保留不透明深度测试并停止写深度。 */
+	public function beginTransparent():Void {
+		var state:Context3DState = _context.__state;
+		_srcRGB = state.blendSourceRGBFactor;
+		_dstRGB = state.blendDestinationRGBFactor;
+		_srcAlpha = state.blendSourceAlphaFactor;
+		_dstAlpha = state.blendDestinationAlphaFactor;
+		_equation = _context.__contextState.__glBlendEquation;
+		_transparent = true;
+		_context.setDepthTest(false, LESS);
+		_context.__flushGLDepth();
+		_context.__setGLBlend(true);
+		_context.setBlendFactors(ONE, ONE_MINUS_SOURCE_ALPHA);
+		_context.__flushGLBlend();
+	}
+
 	public function restore():Void {
 		if (_gl.isContextLost()) return;
+		if (_transparent) {
+			_context.setBlendFactorsSeparate(_srcRGB, _dstRGB, _srcAlpha, _dstAlpha);
+			_context.__flushGLBlend();
+			_context.__setGLBlendEquation(_equation);
+			_transparent = false;
+		}
 		_input.restore();
 		_gl.bindBuffer(_gl.ARRAY_BUFFER, _arrayBuffer);
 		_gl.useProgram(_program);
