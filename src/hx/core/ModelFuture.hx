@@ -13,6 +13,8 @@ import lime.math.Rectangle;
 
 /** 复用请求队列，基础色图片解码完成后再交付模型。 */
 class ModelFuture extends Future<ModelAsset, String> {
+	public var surfaceMaps:Bool = false;
+
 	override public function post():Void {
 		RequestQueue.loadBytes(path, function(bytes:Bytes, failure:FutureErrorEvent):Void {
 			if (failure != null) {
@@ -38,15 +40,22 @@ class ModelFuture extends Future<ModelAsset, String> {
 		var images:Map<Int, Array<Int>> = [];
 		var textures:Array<Texture3D> = [];
 		var remaining:Int = 0;
-		for (mat in data.materials) {
-			var index:Int = mat.baseColorTexture;
-			if (index < 0) continue;
+		function requireTexture(index:Int):Void {
+			if (index < 0) return;
 			var id:Int = data.textures[index].source;
 			if (!images.exists(id)) {
 				images.set(id, []);
 				remaining++;
 			}
 			if (images[id].indexOf(index) < 0) images[id].push(index);
+		}
+		for (mat in data.materials) {
+			requireTexture(mat.baseColorTexture);
+			if (surfaceMaps) {
+				requireTexture(mat.metallicRoughnessTexture);
+				requireTexture(mat.occlusionTexture);
+				requireTexture(mat.emissiveTexture);
+			}
 		}
 		if (remaining == 0) {
 			finish(data, textures);

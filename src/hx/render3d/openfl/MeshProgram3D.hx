@@ -109,34 +109,45 @@ class MeshProgram3D {
 	private var _samplers:Array<GLUniformLocation>;
 	private var _tints:Float32Array;
 	private var _slotCount:Int = 0;
+	private var _lighting:SurfaceUniforms3D;
+	private var _depth:Bool;
+	private var _lit:Bool;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false) {
 		_gl = gl;
 		_textured = textured;
+		_depth = pass == 3;
+		_lit = pass == 1 || pass == 2;
 		_program = gl.createProgram();
 		if (_program == null) throw "无法创建三维着色程序";
 		var prefix:String = textured ? "#define TEXTURED\n" : "";
 		if (multi) prefix += "#define MULTI_TEXTURE\n";
+		if (_depth) prefix += "#define DEPTH_PASS\n";
+		if (pass == 2) prefix += "#define SHADOW\n";
+		if (local) prefix += "#define LOCAL_LIGHTS\n";
+		if (maps) prefix += "#define SURFACE_MAPS\n";
 		try {
-			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + VERTEX);
-			attach(gl.FRAGMENT_SHADER, prefix + FRAGMENT);
+			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
+			attach(gl.FRAGMENT_SHADER, prefix + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
 			gl.bindAttribLocation(_program, 0, "aVertex");
 			if (textured) gl.bindAttribLocation(_program, 1, "aUV");
 			if (joints > 0) {
 				gl.bindAttribLocation(_program, textured ? 2 : 1, "aJoints");
 				gl.bindAttribLocation(_program, textured ? 3 : 2, "aWeights");
 			}
+			if (_lit) gl.bindAttribLocation(_program, 1 + (textured ? 1 : 0) + (joints > 0 ? 2 : 0), "aNormal");
 			gl.linkProgram(_program);
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
+			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps);
 			if (multi) {
 				_color = uniform("uTint[0]");
 				_samplers = [for (i in 0...SkinBatch3D.MAX_SLOTS) uniform("uTex" + i)];
 				_tints = new Float32Array(SkinBatch3D.MAX_SLOTS * 4);
-			} else {
+			} else if (!_depth) {
 				_color = uniform("uColor");
-				_light = uniform("uVertexLight");
+				if (!_lit) _light = uniform("uVertexLight");
 			}
 			if (textured && !multi) {
 				_sampler = uniform("uTexture");
@@ -159,26 +170,34 @@ class MeshProgram3D {
 		return value;
 	}
 
-	public function bind():Void {
+	public function bind(lighting:FrameLighting3D, frame:Int):Void {
 		_gl.useProgram(_program);
+		if (_lit) _lighting.bind(lighting, frame);
 		if (_textured && _samplers == null) _gl.uniform1i(_sampler, 0);
 		_lastSkin = null;
 	}
 
-	public inline function matrix(value:Float32Array):Void {
+	public inline function matrix(value:Float32Array, world:Array<Float>):Void {
+		if (_lit) _lighting.setWorld(world);
 		_gl.uniformMatrix4fv(_matrix, false, value);
 	}
 
-	public function material(value:Material3D):Void {
-		var scale:Float = value.alpha / 255;
+	public function material(value:Material3D, textures:TextureCache3D, frame:Int):Void {
+		if (_depth) {
+			if (_textured) _gl.uniform3f(_alpha, 0, value.alphaCutoff, value.maskFactor);
+			return;
+		}
+		if (_lit) _lighting.material(value, textures, frame);
+		var scale:Float = (_lit ? 1 : value.alpha) / 255;
 		var color:Int = value.color;
 		_gl.uniform4f(_color, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, value.alpha);
-		_gl.uniform1f(_light, value.vertexLighting ? 1 : 0);
+		if (!_lit) _gl.uniform1f(_light, value.vertexLighting ? 1 : 0);
 		if (_textured) _gl.uniform3f(_alpha, value.blendTextureAlpha ? 1 : 0, value.alphaCutoff, value.maskFactor);
 	}
 
 	/** 颜色和亮度开关走常量，动态调整材质无需重传顶点。未使用的采样器指向有效的槽 0。 */
 	public function materials(values:Array<Material3D>):Void {
+		if (_lit) _lighting.materials(values);
 		if (values.length != _slotCount) {
 			_slotCount = values.length;
 			for (i in 0..._samplers.length) _gl.uniform1i(_samplers[i], i < _slotCount ? i : 0);

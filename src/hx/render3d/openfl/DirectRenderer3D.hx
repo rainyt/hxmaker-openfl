@@ -5,6 +5,7 @@ import hx.display3d.Camera3D;
 import hx.display3d.Mesh3D;
 import hx.display3d.Scene3D;
 import hx.geom.Matrix3D;
+import hx.light.Environment3D;
 import hx.geometry3d.Geometry3D;
 import hx.material3d.Material3D;
 import hx.render3d.RenderQueue3D;
@@ -21,7 +22,32 @@ class DirectRenderer3D {
 	private var _gl:WebGLRenderContext;
 	private var _bridge:OpenFLRenderBridge3D;
 	private var _textures:TextureCache3D;
-	private var _programs:Array<MeshProgram3D> = [null, null, null, null, null, null];
+	private var _programs:Map<Int, MeshProgram3D> = [];
+	private var _lighting:FrameLighting3D;
+	private var _environment:Environment3D;
+	private var _shadow:SunShadow3D;
+	private var _shadowCalls:Int;
+	private var _screen:ScreenEffects3D;
+	private var _particles:ParticlePass3D;
+	private var _particleError:String;
+	private var _particleCalls:Int;
+	private var _skyCalls:Int;
+	private var _bloomCalls:Int;
+	private var _skyError:String;
+	private var _bloomError:String;
+	private var _cached:Bool;
+	private var _warning:String;
+	private static inline var BASE:Int = 0;
+	private static inline var LIT:Int = 1;
+	private static inline var SHADOWED:Int = 2;
+	private static inline var DEPTH:Int = 3;
+	private var _pass:Int = BASE;
+	private var _withNormals:Bool = false;
+	private var _vectors:Int;
+	private var _slots:Int;
+	private var _shadowError:String;
+	private var _gpuDisabled:Bool = false;
+	private var _lightDisabled:Bool = false;
 	private var _multiAvailable:Bool;
 	private var _multiBatches:Int;
 	private var _current:MeshProgram3D;
@@ -44,9 +70,9 @@ class DirectRenderer3D {
 		_gl = renderer.gl;
 		_bridge = new OpenFLRenderBridge3D(renderer);
 		_textures = new TextureCache3D(_gl);
-		var vectors:Int = _gl.getParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS);
-		_jointLimit = Std.int(Math.min(64, Math.max(0, (vectors - 8) / 4)));
-		_multiAvailable = _gl.getParameter(_gl.MAX_TEXTURE_IMAGE_UNITS) >= SkinBatch3D.MAX_SLOTS;
+		_vectors = _gl.getParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS);
+		_slots = _gl.getParameter(_gl.MAX_TEXTURE_IMAGE_UNITS);
+		_multiAvailable = _slots >= SkinBatch3D.MAX_SLOTS;
 	}
 
 	public function render(scene:Scene3D, camera:Camera3D, clockwise:Bool):Void {
@@ -54,16 +80,60 @@ class DirectRenderer3D {
 		var height:Int = _bridge.height;
 		if (width <= 0 || height <= 0 || !_bridge.isMainTarget()) return;
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
-		_queue.collect(scene.root, _viewProjection);
+		_environment = scene.environment;
+		_warning = null;
+		_shadowCalls = _skyCalls = _bloomCalls = _particleCalls = 0;
+		if (scene.particles == null) {
+			_particleError = null;
+			if (_particles != null) _particles.dispose();
+			_particles = null;
+		}
+		_cached = false;
+		var lit:Bool = _environment != null && !_lightDisabled;
+		if (lit != _withNormals) {
+			// 切换布局时只保留一种交错格式，未开启光照的场景不增加法线带宽。
+			for (entry in _resident) _gl.deleteBuffer(entry.handle);
+			_buffers.clear();
+			_resident.resize(0);
+			_withNormals = lit;
+		}
+		_jointLimit = _gpuDisabled ? 0 : Std.int(Math.min(64, Math.max(0, (_vectors - (lit ? 28 : 8)) / 4)));
+		if (lit) {
+			if (_lighting == null) _lighting = new FrameLighting3D();
+			_lighting.update(_environment, camera, _viewProjection);
+		}
+		if (!lit || !_environment.sun.shadows || _environment.sun.intensity <= 0 || _environment.sun.shadowStrength <= 0) {
+			if (_shadow != null) _shadow.dispose();
+			_shadow = null;
+			_shadowError = null;
+		} else if (_slots < 5) _warning = "纹理槽不足，已关闭阴影";
+		else if (_shadowError != null) _warning = _shadowError;
+		else if (_shadow == null) _shadow = new SunShadow3D(_gl);
+		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP);
+		if (_shadow != null && _queue.casters.length == 0 && _shadow.map != null) _shadow.dispose();
+		if (!lit || !_environment.skyEnabled) _skyError = null;
+		if (!lit || _environment.bloomStrength <= 0) {
+			_bloomError = null;
+			if (_screen != null && _screen.bytes > 0) _screen.releaseBloom();
+		}
+		if (lit && (_environment.skyEnabled || _environment.bloomStrength > 0) && _screen == null)
+			_screen = new ScreenEffects3D(_gl, _bridge, _textures);
 		_calls = _triangles = _gpuDraws = _cpuDraws = _multiBatches = 0;
 		_current = null;
 		_bound = null;
 		_material = null;
 		_frame++;
-		if (_queue.opaque.length + _queue.transparent.length > 0) submit(scene.batchMode);
+		if (_queue.opaque.length + _queue.transparent.length > 0 || (lit && _environment.skyEnabled)
+			|| (scene.particles != null && scene.particles.count > 0)) submit(scene, camera);
 		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
 		for (mesh in _queue.culled) {
-			if (mesh.material.texture != null) _textures.retain(mesh.material.texture, _frame);
+			var mat:Material3D = mesh.material;
+			if (mat.texture != null) _textures.retain(mat.texture, _frame);
+			if (lit && mat.hasSurfaceMaps()) {
+				if (mat.metallicRoughnessTexture != null) _textures.retain(mat.metallicRoughnessTexture, _frame);
+				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
+				if (mat.emissiveTexture != null) _textures.retain(mat.emissiveTexture, _frame);
+			}
 			var key:{} = mesh.geometry;
 			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
 			var buffer:GeometryBuffer3D = _buffers.get(key);
@@ -78,6 +148,10 @@ class DirectRenderer3D {
 		_textures.collect(_frame);
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length, _textures.count, _gpuDraws,
 			_cpuDraws, _queue.opaque.length + _queue.transparent.length, _multiBatches);
+		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
+		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
+		if (_screen != null) bytes += _screen.bytes;
+		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _bloomError ?? _particleError, _particleCalls);
 	}
 
 	private function retainBatch(batch:SkinBatch3D, cpu:Bool):Void {
@@ -87,14 +161,65 @@ class DirectRenderer3D {
 		if (buffer != null) buffer.lastFrame = _frame;
 	}
 
-	private function submit(mode:BatchMode3D):Void {
+	private function submit(scene:Scene3D, camera:Camera3D):Void {
+		var mode:BatchMode3D = scene.batchMode;
 		_bridge.capture();
 		try {
 			_bridge.begin();
-			drawOpaque(mode);
+			_pass = _withNormals ? LIT : BASE;
+			if (_shadow != null && _queue.casters.length > 0 && _queue.opaque.length + _queue.transparent.length > 0) {
+				try {
+					if (_shadow.prepare(_queue.casters, _lighting, _environment.sun.shadowResolution, _bridge, _textures)) {
+						_pass = DEPTH;
+						drawOpaque(mode, _queue.casters);
+					} else _cached = true;
+					_shadow.finish(_bridge, _textures);
+					_pass = SHADOWED;
+				} catch (reason:Dynamic) {
+					_bridge.mainTarget();
+					_shadow.dispose();
+					_shadow = null;
+					_shadowError = _warning = "阴影已停用：" + Std.string(reason);
+					_pass = LIT;
+				}
+				_current = null;
+				_bound = null;
+				_material = null;
+			}
+			drawOpaque(mode, _queue.opaque);
+			if (_withNormals && _environment.skyEnabled && _skyError == null) {
+				try {
+					_screen.sky(_environment, _lighting, _frame);
+					_skyCalls = 1;
+				} catch (error:Dynamic) {
+					_bridge.sky(false);
+					_skyError = "天空已停用：" + Std.string(error);
+				}
+				_current = null;
+				_bound = null;
+			}
 			if (_queue.transparent.length > 0) {
 				_bridge.beginTransparent();
 				for (mesh in _queue.transparent) drawMesh(mesh);
+			}
+			if (scene.particles != null && scene.particles.count > 0 && _particleError == null) {
+				try {
+					if (_particles == null) _particles = new ParticlePass3D(_gl);
+					_particles.draw(scene.particles, camera, _viewProjection, _bridge);
+					_particleCalls = 1;
+				} catch (error:Dynamic) {
+					_particleError = "粒子已停用：" + Std.string(error);
+				}
+			}
+			if (_withNormals && _environment.bloomStrength > 0 && _bloomError == null) {
+				try {
+					_screen.bloom(_environment);
+					_bloomCalls = 3;
+				} catch (error:Dynamic) {
+					_bridge.mainTarget();
+					_screen.releaseBloom();
+					_bloomError = "泛光已停用：" + Std.string(error);
+				}
 			}
 		} catch (error:Dynamic) {
 			_textures.restore();
@@ -110,8 +235,7 @@ class DirectRenderer3D {
 	}
 
 	/** 先完成原始节点裁剪，再决定是否能使用整批顶点。透明队列不经过这里。 */
-	private function drawOpaque(mode:BatchMode3D):Void {
-		var queue:Array<Mesh3D> = _queue.opaque;
+	private function drawOpaque(mode:BatchMode3D, queue:Array<Mesh3D>):Void {
 		var i:Int = 0;
 		while (i < queue.length) {
 			var mesh:Mesh3D = queue[i];
@@ -128,7 +252,7 @@ class DirectRenderer3D {
 				i++;
 				continue;
 			}
-			var packed:Bool = batch.sections.length == 0 || (mode == MULTI_TEXTURE && _multiAvailable && batch.supportsMultiTexture());
+			var packed:Bool = batch.sections.length == 0 || (mode == MULTI_TEXTURE && _multiAvailable && batch.supportsMultiTexture(_withNormals));
 			if (count == batch.parts.length) {
 				if (packed) drawMesh(mesh, batch);
 				else drawSections(batch);
@@ -151,35 +275,50 @@ class DirectRenderer3D {
 		var geometry:Geometry3D = mesh.geometry;
 		var binding:SkinBinding3D = mesh.skinBinding;
 		var gpu:Bool = binding != null && canSkin(binding);
-		var textured:Bool = mesh.material.texture != null && geometry.uvs != null;
+		var depth:Bool = _pass == DEPTH;
+		var lit:Bool = _pass == LIT || _pass == SHADOWED;
+		var maps:Bool = lit && mesh.material.hasSurfaceMaps() && geometry.uvs != null;
+		var local:Bool = lit && _environment.lights.length > 0;
+		var textured:Bool = (mesh.material.texture != null || maps) && geometry.uvs != null && (!depth || mesh.material.alphaCutoff >= 0);
 		var multi:Bool = batch != null && batch.sections.length > 0;
-		var variant:Int = multi ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
+		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
+		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0);
 		var program:MeshProgram3D = _programs[variant];
 		if (program == null) {
 			try {
-				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi);
+				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps);
 				_programs[variant] = program;
 			} catch (error:Dynamic) {
-				if (multi) {
+				if (depth) throw error;
+				if (multi && length == 0) {
 					trace("[hxmaker] 多纹理程序不可用，改用同材质合批：" + error);
 					_multiAvailable = false;
 					drawSections(batch);
 					return;
 				}
+				if (lit && !gpu) {
+					_lightDisabled = true;
+					_pass = BASE;
+					trace("[hxmaker] 光照程序不可用：" + error);
+					drawMesh(mesh, batch, first, length);
+					return;
+				}
 				if (!gpu) throw error;
 				// 某些驱动虽报告足够的 uniform 数量，却不允许矩阵数组动态索引。
 				trace("[hxmaker] 骨骼着色器不可用，回退 CPU 蒙皮：" + error);
+				_gpuDisabled = true;
 				_jointLimit = 0;
-				drawMesh(mesh, batch);
+				if (length == 0) drawMesh(mesh, batch);
+				else for (i in first...(first + length)) drawMesh(batch.parts[i]);
 				return;
 			}
 		}
 		if (_current != program) {
-			program.bind();
+			program.bind(_lighting, _frame);
 			_current = program;
 			_bound = null;
 			_material = null;
-			_bridge.layout(1 + (textured ? 1 : 0) + (gpu ? 2 : 0));
+			_bridge.layout(1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0));
 		}
 		var cpu:Bool = binding != null && !gpu;
 		var partCount:Int = length > 0 ? length : batch == null ? 1 : batch.parts.length;
@@ -187,11 +326,11 @@ class DirectRenderer3D {
 		if (batch != null) key = batch.layout;
 		if (gpu) {
 			program.skin(binding.skin);
-			_gpuDraws += partCount;
+			if (!depth) _gpuDraws += partCount;
 		} else if (binding != null) {
 			key = binding;
 			if (batch != null) key = batch;
-			_cpuDraws += partCount;
+			if (!depth) _cpuDraws += partCount;
 		}
 		var buffer:GeometryBuffer3D = _buffers.get(key);
 		if (buffer == null) buffer = upload(key, mesh, batch, cpu, multi);
@@ -202,9 +341,11 @@ class DirectRenderer3D {
 			var stride:Int = buffer.stride * 4;
 			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, stride, 0);
 			if (textured) _gl.vertexAttribPointer(1, multi ? 3 : 2, _gl.FLOAT, false, stride, 16);
+			var weightsEnd:Int = stride - (_withNormals ? 12 : 0);
+			if (lit) _gl.vertexAttribPointer(1 + (textured ? 1 : 0) + (gpu ? 2 : 0), 3, _gl.FLOAT, false, stride, weightsEnd);
 			if (gpu) {
-				_gl.vertexAttribPointer(textured ? 2 : 1, 4, _gl.FLOAT, false, stride, stride - 32);
-				_gl.vertexAttribPointer(textured ? 3 : 2, 4, _gl.FLOAT, false, stride, stride - 16);
+				_gl.vertexAttribPointer(textured ? 2 : 1, 4, _gl.FLOAT, false, stride, weightsEnd - 32);
+				_gl.vertexAttribPointer(textured ? 3 : 2, 4, _gl.FLOAT, false, stride, weightsEnd - 16);
 			}
 		}
 		if (cpu && buffer.version != binding.skin.version) {
@@ -212,31 +353,35 @@ class DirectRenderer3D {
 			for (part in 0...partCount) {
 				var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 				var vertices:Array<Float> = member.skinBinding.vertices();
+				var normals:Array<Float> = _withNormals ? member.skinBinding.normals() : null;
 				for (i in 0...member.geometry.vertexCount) {
 					var src:Int = i * 4;
 					for (j in 0...3) buffer.dynamicData[dst + j] = vertices[src + j];
 					dst += buffer.stride;
+					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst - 3 + j] = normals[i * 3 + j];
 				}
 			}
 			_gl.bufferSubData(_gl.ARRAY_BUFFER, 0, buffer.dynamicData);
 			buffer.version = binding.skin.version;
 		}
-		_mvp.copyRawDataFrom(mesh.updateWorld().rawData);
-		_mvp.append(_viewProjection);
+		var world:Array<Float> = mesh.updateWorld().rawData;
+		_mvp.copyRawDataFrom(world);
+		_mvp.append(depth ? _lighting.lightVP : _viewProjection);
 		for (i in 0...16) _values[i] = _mvp.rawData[i];
-		program.matrix(_values);
-		if (multi) {
+		program.matrix(_values, world);
+		if (multi && !depth) {
 			program.materials(batch.materials);
 			for (slot in 0...batch.materials.length) _textures.bind(batch.materials[slot].texture, _frame, slot);
 			_multiBatches++;
 		} else if (_material != mesh.material) {
 			_material = mesh.material;
-			program.material(_material);
-			if (textured) _textures.bind(_material.texture, _frame);
+			program.material(_material, _textures, _frame);
+			if (textured && _material.texture != null) _textures.bind(_material.texture, _frame);
 		}
 		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
 		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
 		_gl.drawArrays(_gl.TRIANGLES, start, count);
+		if (depth) { _shadowCalls++; return; }
 		_calls++;
 		_triangles += Std.int(count / 3);
 	}
@@ -244,7 +389,7 @@ class DirectRenderer3D {
 	/** 首次上传时按布局直接写入最终交错缓冲，不创建合并后的场景对象或网格副本。 */
 	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool):GeometryBuffer3D {
 		var geometry:Geometry3D = mesh.geometry;
-		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8);
+		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0);
 		var count:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
 		var values:Float32Array = new Float32Array(count * stride);
 		var offset:Int = 0;
@@ -255,6 +400,7 @@ class DirectRenderer3D {
 			var uv:Array<Float> = source.uvs;
 			var weights:Array<Float> = cpu ? null : source.influences;
 			var vertices:Array<Float> = cpu ? member.skinBinding.vertices() : source.getVertexData();
+			var normals:Array<Float> = _withNormals ? (cpu ? member.skinBinding.normals() : source.normals()) : null;
 			var slot:Int = multi ? batch.layout.slots[part] : 0;
 			for (i in 0...source.vertexCount) {
 				for (j in 0...4) values[offset++] = vertices[i * 4 + j];
@@ -264,6 +410,7 @@ class DirectRenderer3D {
 					if (multi) values[offset++] = slot;
 				}
 				if (weights != null) for (j in 0...8) values[offset++] = weights[i * 8 + j];
+				if (_withNormals) for (j in 0...3) values[offset++] = normals[i * 3 + j];
 			}
 		}
 		var handle:GLBuffer = _gl.createBuffer();
@@ -295,12 +442,15 @@ class DirectRenderer3D {
 	public function dispose():Void {
 		if (!_gl.isContextLost()) {
 			_bridge.dispose();
+			if (_particles != null) _particles.dispose();
+			if (_screen != null) _screen.dispose();
+			if (_shadow != null) _shadow.dispose();
 			for (buffer in _resident) _gl.deleteBuffer(buffer.handle);
 			_textures.collect(-1);
 			for (program in _programs) if (program != null) program.dispose();
 		}
 		_current = null;
-		_programs.resize(0);
+		_programs.clear();
 		_bound = null;
 		_resident.resize(0);
 		_buffers.clear();

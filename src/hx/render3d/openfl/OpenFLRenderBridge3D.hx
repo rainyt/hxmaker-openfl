@@ -2,6 +2,7 @@ package hx.render3d.openfl;
 
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
+import lime.graphics.opengl.GLFramebuffer;
 import lime.graphics.opengl.GLProgram;
 import openfl.display.OpenGLRenderer;
 import openfl.display3D.Context3D;
@@ -28,6 +29,14 @@ class OpenFLRenderBridge3D {
 	private var _stencil:Bool;
 	private var _cull:Bool;
 	private var _transparent:Bool = false;
+	private var _offscreen:Bool = false;
+	private var _previousTarget:GLFramebuffer;
+	private var _scissor:Bool;
+	private var _drawTarget:Int;
+	public var viewportX(get, never):Int;
+	public var viewportY(get, never):Int;
+	private inline function get_viewportX():Int return _renderer.__offsetX;
+	private inline function get_viewportY():Int return _renderer.__offsetY;
 	private var _srcRGB:Context3DBlendFactor;
 	private var _dstRGB:Context3DBlendFactor;
 	private var _srcAlpha:Context3DBlendFactor;
@@ -42,6 +51,10 @@ class OpenFLRenderBridge3D {
 		_renderer = renderer;
 		_context = renderer.__context3D;
 		_gl = renderer.gl;
+		_drawTarget = _gl.FRAMEBUFFER;
+		#if lime_webgl
+		if (Reflect.isFunction(Reflect.field(_gl, "blitFramebuffer"))) _drawTarget = 0x8CA9;
+		#end
 		if (!isMainTarget()) throw "三维主场景仅支持主帧缓冲";
 		depthBits = _gl.getParameter(_gl.DEPTH_BITS);
 		if (depthBits <= 0 || !_context.__state.backBufferEnableDepthAndStencil)
@@ -92,6 +105,7 @@ class OpenFLRenderBridge3D {
 
 	/** 透明队列使用预乘颜色，保留不透明深度测试并停止写深度。 */
 	public function beginTransparent():Void {
+		if (_transparent) return;
 		var state:Context3DState = _context.__state;
 		_srcRGB = state.blendSourceRGBFactor;
 		_dstRGB = state.blendDestinationRGBFactor;
@@ -110,8 +124,51 @@ class OpenFLRenderBridge3D {
 		_input.layout(count);
 	}
 
+	/** 只替换绘制目标，WebGL 2 的读取目标保持不变。 */
+	public function target(framebuffer:GLFramebuffer, width:Int, height:Int):Void {
+		if (!_offscreen) {
+			_previousTarget = _gl.getParameter(_gl.FRAMEBUFFER_BINDING);
+			_scissor = _context.__contextState.__enableGLScissorTest;
+			_offscreen = true;
+			_context.__setGLScissorTest(false);
+		}
+		_gl.bindFramebuffer(_drawTarget, framebuffer);
+		_gl.viewport(0, 0, width, height);
+	}
+
+	public function mainTarget():Void {
+		if (!_offscreen) return;
+		_gl.bindFramebuffer(_drawTarget, _previousTarget);
+		_context.__setGLScissorTest(_scissor);
+		_renderer.setViewport();
+		_offscreen = false;
+		_previousTarget = null;
+	}
+
+	public function sky(enabled:Bool):Void {
+		_context.setDepthTest(!enabled, enabled ? LESS_EQUAL : LESS);
+		_context.__flushGLDepth();
+	}
+
+	public function additive():Void {
+		beginTransparent();
+		_context.setBlendFactors(ONE, ONE);
+		_context.__flushGLBlend();
+	}
+
+	public function post(additive:Bool):Void {
+		beginTransparent();
+		_context.__setGLDepthTest(false);
+		_context.__setGLBlend(additive);
+		if (additive) {
+			_context.setBlendFactors(ONE, ONE);
+			_context.__flushGLBlend();
+		}
+	}
+
 	public function restore():Void {
 		if (_gl.isContextLost()) return;
+		mainTarget();
 		if (_transparent) {
 			_context.setBlendFactorsSeparate(_srcRGB, _dstRGB, _srcAlpha, _dstAlpha);
 			_context.__flushGLBlend();

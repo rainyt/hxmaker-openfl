@@ -14,6 +14,8 @@ class TextureCache3D {
 	private var _previous:Array<GLTexture> = [];
 	private var _active:Int;
 	private var _captured:Int = 0;
+	private var _slots:Array<Int> = [];
+	private var _mask:Int = 0;
 	private var _bound:Array<Texture3D> = [];
 	private var _maxSize:Int;
 	public var count(get, never):Int;
@@ -28,16 +30,31 @@ class TextureCache3D {
 	}
 
 	public function bind(texture:Texture3D, frame:Int, slot:Int = 0):Void {
-		if (slot < _captured && _bound[slot] == texture) return;
+		if ((_mask & (1 << slot)) != 0 && _bound[slot] == texture) return;
+		activate(slot);
+		bindSource(texture, frame, slot);
+	}
+
+	/** 临时渲染目标也经过同一套纹理槽保护。 */
+	public function bindRaw(handle:GLTexture, slot:Int = 0):Void {
+		activate(slot);
+		_gl.bindTexture(_gl.TEXTURE_2D, handle);
+		_bound[slot] = null;
+	}
+
+	private function activate(slot:Int):Void {
 		if (_captured == 0) _active = _gl.getParameter(_gl.ACTIVE_TEXTURE);
-		// 所有批次从槽 0 连续绑定，只对本帧首次使用的槽位查询原生状态。
-		if (slot >= _captured) {
-			while (_captured <= slot) {
-				_gl.activeTexture(_gl.TEXTURE0 + _captured);
-				_previous[_captured] = _gl.getParameter(_gl.TEXTURE_BINDING_2D);
-				_captured++;
-			}
-		} else _gl.activeTexture(_gl.TEXTURE0 + slot);
+		// 阴影使用高槽位，按实际访问记录，避免查询中间未使用的纹理槽。
+		_gl.activeTexture(_gl.TEXTURE0 + slot);
+		var bit:Int = 1 << slot;
+		if ((_mask & bit) == 0) {
+			_previous[slot] = _gl.getParameter(_gl.TEXTURE_BINDING_2D);
+			_slots[_captured++] = slot;
+			_mask |= bit;
+		}
+	}
+
+	private function bindSource(texture:Texture3D, frame:Int, slot:Int):Void {
 		var entry:TextureEntry3D = _entries.get(texture);
 		if (entry == null) {
 			if (texture.width > _maxSize || texture.height > _maxSize) throw "模型贴图超过设备尺寸上限";
@@ -92,12 +109,13 @@ class TextureCache3D {
 	public function restore():Void {
 		if (_captured == 0 || _gl.isContextLost()) return;
 		while (_captured > 0) {
-			var slot:Int = --_captured;
+			var slot:Int = _slots[--_captured];
 			_gl.activeTexture(_gl.TEXTURE0 + slot);
 			_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
 			_bound[slot] = null;
 			_previous[slot] = null;
 		}
+		_mask = 0;
 		_gl.activeTexture(_active);
 	}
 
