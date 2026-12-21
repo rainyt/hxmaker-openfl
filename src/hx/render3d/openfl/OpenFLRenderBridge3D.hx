@@ -188,6 +188,9 @@ class OpenFLRenderBridge3D {
 		// OpenFL 在回调返回后统一调用 setViewport。
 	}
 
+	#if hxmaker_3d_profile
+	public inline function hasVao():Bool return _input.hasVao();
+	#end
 	public function dispose():Void {
 		_input.dispose();
 	}

@@ -1,6 +1,9 @@
 package hx.render3d.openfl;
 
 import haxe.ds.ObjectMap;
+#if hxmaker_3d_profile
+import hx.render3d.RenderProfile3D;
+#end
 import hx.display3d.Camera3D;
 import hx.display3d.Mesh3D;
 import hx.display3d.Scene3D;
@@ -19,6 +22,11 @@ import openfl.display.OpenGLRenderer;
 
 /** 主帧缓冲前向绘制，两个队列共享着色器和矩阵暂存区。 */
 class DirectRenderer3D {
+	#if hxmaker_3d_profile
+	private var _profile:RenderProfile3D;
+	private var _gpuTimer:GpuTimer3D;
+	private var _residentBytes:Float = 0;
+	#end
 	private var _gl:WebGLRenderContext;
 	private var _bridge:OpenFLRenderBridge3D;
 	private var _textures:TextureCache3D;
@@ -79,6 +87,18 @@ class DirectRenderer3D {
 		var width:Int = _bridge.width;
 		var height:Int = _bridge.height;
 		if (width <= 0 || height <= 0 || !_bridge.isMainTarget()) return;
+		#if hxmaker_3d_profile
+		if (_profile != scene.stats.profile) {
+			if (_gpuTimer != null) _gpuTimer.dispose();
+			_profile = scene.stats.profile;
+			_gpuTimer = new GpuTimer3D(_gl);
+		}
+		_profile.begin(scene.stats.frames + 1, width, height);
+		_profile.vao = _bridge.hasVao();
+		_textures.uploadBytes = 0;
+		_textures.binds = 0;
+		var oldQuadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
+		#end
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
 		_environment = scene.environment;
 		_warning = null;
@@ -94,6 +114,9 @@ class DirectRenderer3D {
 			// 切换布局时只保留一种交错格式，未开启光照的场景不增加法线带宽。
 			for (entry in _resident) _gl.deleteBuffer(entry.handle);
 			_buffers.clear();
+			#if hxmaker_3d_profile
+			_residentBytes = 0;
+			#end
 			_resident.resize(0);
 			_withNormals = lit;
 		}
@@ -109,7 +132,15 @@ class DirectRenderer3D {
 		} else if (_slots < 5) _warning = "纹理槽不足，已关闭阴影";
 		else if (_shadowError != null) _warning = _shadowError;
 		else if (_shadow == null) _shadow = new SunShadow3D(_gl);
+		#if hxmaker_3d_profile
+		var queueStart:Float = RenderProfile3D.now();
+		#end
 		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP);
+		#if hxmaker_3d_profile
+		_profile.queueMs = RenderProfile3D.now() - queueStart;
+		_profile.worldUpdates = _queue.worldUpdates;
+		_profile.visitedNodes = _queue.visitedNodes;
+		#end
 		if (_shadow != null && _queue.casters.length == 0 && _shadow.map != null) _shadow.dispose();
 		if (!lit || !_environment.skyEnabled) _skyError = null;
 		if (!lit || _environment.bloomStrength <= 0) {
@@ -152,6 +183,18 @@ class DirectRenderer3D {
 		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
 		if (_screen != null) bytes += _screen.bytes;
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _bloomError ?? _particleError, _particleCalls);
+		#if hxmaker_3d_profile
+		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
+		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
+		_profile.vertexBytes = _residentBytes + streamBytes + quadBytes;
+		_profile.vertexUploadBytes += quadBytes - oldQuadBytes + (_particleCalls == 0 ? 0 : streamBytes);
+		_profile.textureBytes = _textures.residentBytes;
+		_profile.textureUploadBytes = _textures.uploadBytes;
+		_profile.textureBinds = _textures.binds;
+		_profile.particles = _particleCalls == 0 ? 0 : scene.particles.count;
+		_profile.shadowSize = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
+		_profile.finish();
+		#end
 	}
 
 	private function retainBatch(batch:SkinBatch3D, cpu:Bool):Void {
@@ -163,9 +206,19 @@ class DirectRenderer3D {
 
 	private function submit(scene:Scene3D, camera:Camera3D):Void {
 		var mode:BatchMode3D = scene.batchMode;
+		#if hxmaker_3d_profile
+		var mark:Float = RenderProfile3D.now();
+		#end
 		_bridge.capture();
 		try {
+			#if hxmaker_3d_profile
+			_gpuTimer.begin(_profile);
+			#end
 			_bridge.begin();
+			#if hxmaker_3d_profile
+			_profile.stateMs = RenderProfile3D.now() - mark;
+			mark = RenderProfile3D.now();
+			#end
 			_pass = _withNormals ? LIT : BASE;
 			if (_shadow != null && _queue.casters.length > 0 && _queue.opaque.length + _queue.transparent.length > 0) {
 				try {
@@ -186,7 +239,15 @@ class DirectRenderer3D {
 				_bound = null;
 				_material = null;
 			}
+			#if hxmaker_3d_profile
+			if (_shadow != null) _profile.shadowMs = RenderProfile3D.now() - mark;
+			mark = RenderProfile3D.now();
+			#end
 			drawOpaque(mode, _queue.opaque);
+			#if hxmaker_3d_profile
+			_profile.mainMs = RenderProfile3D.now() - mark;
+			mark = RenderProfile3D.now();
+			#end
 			if (_withNormals && _environment.skyEnabled && _skyError == null) {
 				try {
 					_screen.sky(_environment, _lighting, _frame);
@@ -198,10 +259,18 @@ class DirectRenderer3D {
 				_current = null;
 				_bound = null;
 			}
+			#if hxmaker_3d_profile
+			if (_skyCalls != 0) _profile.effectsMs = RenderProfile3D.now() - mark;
+			mark = RenderProfile3D.now();
+			#end
 			if (_queue.transparent.length > 0) {
 				_bridge.beginTransparent();
 				for (mesh in _queue.transparent) drawMesh(mesh);
 			}
+			#if hxmaker_3d_profile
+			if (_queue.transparent.length > 0) _profile.mainMs += RenderProfile3D.now() - mark;
+			mark = RenderProfile3D.now();
+			#end
 			if (scene.particles != null && scene.particles.count > 0 && _particleError == null) {
 				try {
 					if (_particles == null) _particles = new ParticlePass3D(_gl);
@@ -221,13 +290,26 @@ class DirectRenderer3D {
 					_bloomError = "泛光已停用：" + Std.string(error);
 				}
 			}
+			#if hxmaker_3d_profile
+			if (_particleCalls + _bloomCalls > 0) _profile.effectsMs += RenderProfile3D.now() - mark;
+			#end
 		} catch (error:Dynamic) {
+			#if hxmaker_3d_profile
+			_gpuTimer.end();
+			#end
 			_textures.restore();
 			_bridge.restore();
 			throw error;
 		}
+		#if hxmaker_3d_profile
+		mark = RenderProfile3D.now();
+		_gpuTimer.end();
+		#end
 		_textures.restore();
 		_bridge.restore();
+		#if hxmaker_3d_profile
+		_profile.stateMs += RenderProfile3D.now() - mark;
+		#end
 	}
 
 	private inline function canSkin(binding:SkinBinding3D):Bool {
@@ -314,6 +396,9 @@ class DirectRenderer3D {
 			}
 		}
 		if (_current != program) {
+			#if hxmaker_3d_profile
+			_profile.programBinds++;
+			#end
 			program.bind(_lighting, _frame);
 			_current = program;
 			_bound = null;
@@ -361,6 +446,9 @@ class DirectRenderer3D {
 					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst - 3 + j] = normals[i * 3 + j];
 				}
 			}
+			#if hxmaker_3d_profile
+			_profile.vertexUploadBytes += buffer.dynamicData.length * 4.0;
+			#end
 			_gl.bufferSubData(_gl.ARRAY_BUFFER, 0, buffer.dynamicData);
 			buffer.version = binding.skin.version;
 		}
@@ -381,7 +469,13 @@ class DirectRenderer3D {
 		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
 		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
 		_gl.drawArrays(_gl.TRIANGLES, start, count);
-		if (depth) { _shadowCalls++; return; }
+		if (depth) {
+			#if hxmaker_3d_profile
+			_profile.shadowTriangles += Std.int(count / 3);
+			#end
+			_shadowCalls++;
+			return;
+		}
 		_calls++;
 		_triangles += Std.int(count / 3);
 	}
@@ -422,6 +516,10 @@ class DirectRenderer3D {
 		_resident.push(buffer);
 		_buffers.set(key, buffer);
 		_gl.bindBuffer(_gl.ARRAY_BUFFER, handle);
+		#if hxmaker_3d_profile
+		_profile.vertexUploadBytes += values.length * 4.0;
+		_residentBytes += values.length * 4.0;
+		#end
 		_gl.bufferData(_gl.ARRAY_BUFFER, values, cpu ? _gl.DYNAMIC_DRAW : _gl.STATIC_DRAW);
 		return buffer;
 	}
@@ -432,6 +530,9 @@ class DirectRenderer3D {
 		while (i > 0) {
 			var buffer:GeometryBuffer3D = _resident[--i];
 			if (buffer.lastFrame == _frame) continue;
+			#if hxmaker_3d_profile
+			_residentBytes -= buffer.count * buffer.stride * 4.0;
+			#end
 			_gl.deleteBuffer(buffer.handle);
 			_buffers.remove(buffer.key);
 			var last:GeometryBuffer3D = _resident.pop();
@@ -441,6 +542,9 @@ class DirectRenderer3D {
 
 	public function dispose():Void {
 		if (!_gl.isContextLost()) {
+			#if hxmaker_3d_profile
+			if (_gpuTimer != null) _gpuTimer.dispose();
+			#end
 			_bridge.dispose();
 			if (_particles != null) _particles.dispose();
 			if (_screen != null) _screen.dispose();

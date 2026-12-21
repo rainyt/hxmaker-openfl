@@ -152,6 +152,9 @@ class ScreenEffects3D {
 		_gl.drawArrays(_gl.TRIANGLES, 0, 3);
 	}
 
+	#if hxmaker_3d_profile
+	public inline function bufferBytes():Int return _quad == null ? 0 : 24;
+	#end
 	public function releaseBloom():Void {
 		if (_copy != null) _copy.dispose();
 		if (_a != null) _a.dispose();

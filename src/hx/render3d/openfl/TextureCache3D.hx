@@ -18,6 +18,25 @@ class TextureCache3D {
 	private var _mask:Int = 0;
 	private var _bound:Array<Texture3D> = [];
 	private var _maxSize:Int;
+	#if hxmaker_3d_profile
+	public var residentBytes(default, null):Float = 0;
+	public var uploadBytes:Float = 0;
+	public var binds:Int = 0;
+	
+	/** 只在创建、释放时计算 RGBA8 纹理的完整 Mipmap 链。 */
+	private function storage(texture:Texture3D):Float {
+		var w:Int = texture.width, h:Int = texture.height;
+		var bytes:Float = w * 4.0 * h;
+		if (texture.minFilter >= 9984 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
+			while (w > 1 || h > 1) {
+				if (w > 1) w >>= 1;
+				if (h > 1) h >>= 1;
+				bytes += w * 4.0 * h;
+			}
+		}
+		return bytes;
+	}
+	#end
 	public var count(get, never):Int;
 
 	public function new(gl:WebGLRenderContext) {
@@ -43,6 +62,9 @@ class TextureCache3D {
 	}
 
 	private function activate(slot:Int):Void {
+		#if hxmaker_3d_profile
+		binds++;
+		#end
 		if (_captured == 0) _active = _gl.getParameter(_gl.ACTIVE_TEXTURE);
 		// 阴影使用高槽位，按实际访问记录，避免查询中间未使用的纹理槽。
 		_gl.activeTexture(_gl.TEXTURE0 + slot);
@@ -65,6 +87,10 @@ class TextureCache3D {
 			_resident.push(entry);
 			_gl.bindTexture(_gl.TEXTURE_2D, handle);
 			upload(texture);
+			#if hxmaker_3d_profile
+			residentBytes += storage(texture);
+			uploadBytes += texture.width * 4.0 * texture.height;
+			#end
 		} else {
 			_gl.bindTexture(_gl.TEXTURE_2D, entry.handle);
 			entry.frame = frame;
@@ -129,6 +155,9 @@ class TextureCache3D {
 		while (i > 0) {
 			var entry:TextureEntry3D = _resident[--i];
 			if (entry.frame == frame) continue;
+			#if hxmaker_3d_profile
+			residentBytes -= storage(entry.source);
+			#end
 			_gl.deleteTexture(entry.handle);
 			_entries.remove(entry.source);
 			var last:TextureEntry3D = _resident.pop();

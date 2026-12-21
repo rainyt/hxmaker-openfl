@@ -47,6 +47,9 @@ class ParticlePass3D {
 	private var _camera:Matrix3D = new Matrix3D();
 	private var _corners:Array<Int> = [0,1,3,0,3,2];
 
+	#if hxmaker_3d_profile
+	public inline function bufferBytes():Int return _vertices == null ? 0 : _vertices.length * 4;
+	#end
 	public function new(gl:WebGLRenderContext) {
 		_gl = gl;
 		_program = new ScreenProgram3D(gl, VERTEX, FRAGMENT);

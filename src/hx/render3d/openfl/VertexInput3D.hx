@@ -17,6 +17,9 @@ class VertexInput3D {
 	private var _captured:Int = 0;
 	private var _enabledCount:Int = 0;
 
+	#if hxmaker_3d_profile
+	public inline function hasVao():Bool return _vao != null;
+	#end
 	public function new(gl:WebGLRenderContext) {
 		_gl = gl;
 		_api = cast gl;

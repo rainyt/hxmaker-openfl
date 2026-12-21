@@ -50,7 +50,13 @@ class MainRender3DDisplay extends Sprite {
 	public function updateScene(dt:Float):Void {
 		var current:Scene3D = scene;
 		if (current.isDisposed) return;
+		#if hxmaker_3d_profile
+		var updateStart:Float = hx.render3d.RenderProfile3D.now();
+		#end
 		if (current.onUpdate != null) current.onUpdate(dt);
+		#if hxmaker_3d_profile
+		current.stats.profile.addUpdate(hx.render3d.RenderProfile3D.now() - updateStart);
+		#end
 		// 更新回调允许切换或解绑主场景。
 		if (current != scene || current.isDisposed || _lost || _failed) return;
 		if (current.autoRender || current.renderVersion != _version) {
@@ -64,12 +70,20 @@ class MainRender3DDisplay extends Sprite {
 		if (_lost || _failed || scene.isDisposed || event.renderer != _owner.__renderer) return;
 		var renderer:OpenGLRenderer = cast event.renderer;
 		if (renderer.gl == null || renderer.gl.isContextLost()) return;
+		#if hxmaker_3d_profile
+		var previous:Int = scene.stats.frames;
+		#end
 		try {
 			if (_renderer == null) _renderer = new DirectRenderer3D(renderer);
 			_renderer.render(scene, _camera, _clockwise);
 		} catch (error:Dynamic) {
 			fail(Std.string(error));
+			return;
 		}
+		#if hxmaker_3d_profile
+		var profile:hx.render3d.RenderProfile3D = scene.stats.profile;
+		if (previous != scene.stats.frames && profile.onFrame != null) profile.onFrame(profile);
+		#end
 	}
 
 	private function onUnsupported(event:RenderEvent):Void {
