@@ -40,7 +40,7 @@ class SunShadow3D {
 		}
 		for (i in 0...items.length) {
 			var mesh:Mesh3D = items[i];
-			var pose:Int = mesh.skinBinding == null ? 0 : mesh.skinBinding.skin.version;
+			var pose:Int = mesh.instances != null ? mesh.instances.transformVersion : mesh.skinBinding == null ? 0 : mesh.skinBinding.skin.version;
 			var cutoff:Float = mesh.material.alphaCutoff;
 			var mask:Texture3D = cutoff >= 0 ? mesh.material.texture : null;
 			if (_casters[i] != mesh || _versions[i] != mesh.worldVersion || _poses[i] != pose || _masks[i] != mask

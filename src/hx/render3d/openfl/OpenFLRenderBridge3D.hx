@@ -120,8 +120,14 @@ class OpenFLRenderBridge3D {
 		_context.__flushGLBlend();
 	}
 
-	public inline function layout(count:Int):Void {
-		_input.layout(count);
+	public inline function canInstance():Bool return _input.instancing;
+
+	public inline function drawInstances(count:Int, indexSize:Int, instances:Int):Void {
+		_input.drawInstances(count, indexSize, instances);
+	}
+
+	public inline function layout(count:Int, instanced:Bool = false):Void {
+		_input.layout(count, instanced);
 	}
 
 	/** 只替换绘制目标，WebGL 2 的读取目标保持不变。 */

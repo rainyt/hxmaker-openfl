@@ -53,6 +53,10 @@ class SurfaceShader3D {
 			          + uSkin[int(aJoints.z)] * aWeights.z + uSkin[int(aJoints.w)] * aWeights.w;
 			p = skin * p;
 			#endif
+			#ifdef INSTANCED
+			mat4 instanceWorld = instanceMatrix();
+			p = instanceWorld * p;
+			#endif
 			gl_Position = uMVP * p;
 			#ifdef TEXTURED
 			vUV = aUV;
@@ -61,6 +65,8 @@ class SurfaceShader3D {
 			vWorld = (uWorld * p).xyz;
 			#ifdef SKIN_COUNT
 			vNormal = transformNormal(mat3(uWorld) * mat3(skin), aNormal);
+			#elif defined(INSTANCED)
+			vNormal = transformNormal(mat3(uWorld) * mat3(instanceWorld), aNormal);
 			#else
 			vNormal = transformNormal(mat3(uWorld), aNormal);
 			#endif
@@ -74,6 +80,9 @@ class SurfaceShader3D {
 			vEmission = uEmission[slot].rgb;
 			#else
 			vColor = uColor;
+			#ifdef INSTANCED
+			vColor.rgb *= aInstanceColor;
+			#endif
 			vSurface = uSurface;
 			vEmission = uEmission.rgb;
 			#endif

@@ -5,11 +5,16 @@ import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import lime.graphics.opengl.GLVertexArrayObject;
 import lime.graphics.opengl.ext.OES_vertex_array_object;
+import lime.graphics.opengl.ext.ANGLE_instanced_arrays;
 
 /** 优先隔离顶点数组。老设备按本帧用到的属性数量保存状态。 */
 class VertexInput3D {
 	private var _gl:WebGLRenderContext;
 	private var _api:WebGL2RenderContext;
+	private var _angle:ANGLE_instanced_arrays;
+	private var _first:Int = -1;
+	private var _savedDivisors:Array<Int> = [];
+	public var instancing(default, null):Bool = false;
 	private var _ext:OES_vertex_array_object;
 	private var _vao:GLVertexArrayObject;
 	private var _previous:GLVertexArrayObject;
@@ -27,14 +32,35 @@ class VertexInput3D {
 		#if lime_webgl
 		if (Reflect.isFunction(Reflect.field(gl, "createVertexArray"))) {
 			_vao = _api.createVertexArray();
+			instancing = Reflect.isFunction(Reflect.field(gl, "drawElementsInstanced")) && Reflect.isFunction(Reflect.field(gl, "vertexAttribDivisor"));
 		} else {
+			_angle = gl.getExtension("ANGLE_instanced_arrays");
+			instancing = _angle != null;
 			_ext = gl.getExtension("OES_vertex_array_object");
 			if (_ext != null) _vao = _ext.createVertexArrayOES();
 		}
 		#elseif (lime_opengl || lime_opengles)
 		var version:String = Std.string(gl.getParameter(gl.VERSION));
 		if (~/^(OpenGL ES )?[3-9]\./.match(version)) _vao = _api.createVertexArray();
+		instancing = ~/^(OpenGL ES 3[.]|3[.][3-9]|[4-9][.])/.match(version);
 		#end
+		if (instancing && gl.getParameter(gl.MAX_VERTEX_ATTRIBS) < 7) instancing = false;
+	}
+
+	private inline function divisor(slot:Int, value:Int):Void {
+		if (_angle == null) _api.vertexAttribDivisor(slot, value);
+		else _angle.vertexAttribDivisorANGLE(slot, value);
+	}
+
+	public inline function drawInstances(count:Int, indexSize:Int, instances:Int):Void {
+		if (indexSize == 0) {
+			if (_angle == null) _api.drawArraysInstanced(_gl.TRIANGLES, 0, count, instances);
+			else _angle.drawArraysInstancedANGLE(_gl.TRIANGLES, 0, count, instances);
+		} else {
+			var type:Int = indexSize == 2 ? _gl.UNSIGNED_SHORT : _gl.UNSIGNED_INT;
+			if (_angle == null) _api.drawElementsInstanced(_gl.TRIANGLES, count, type, 0, instances);
+			else _angle.drawElementsInstancedANGLE(_gl.TRIANGLES, count, type, 0, instances);
+		}
 	}
 
 	public function capture():Void {
@@ -54,13 +80,26 @@ class VertexInput3D {
 	}
 
 	/** 仅在无独立顶点数组的设备上按需保护新增属性。 */
-	public function layout(count:Int):Void {
+	public function layout(count:Int, instanced:Bool = false):Void {
+		var first:Int = instanced ? count : -1;
+		if (instanced) count += 4;
 		if (_vao == null) {
 			while (_captured < count) {
 				if (_captured == _attributes.length) _attributes.push(new AttributeState3D());
 				_attributes[_captured].capture(_gl, _captured);
+				if (instancing) {
+					var previous:Int = _gl.getVertexAttrib(_captured, 0x88FE);
+					_savedDivisors[_captured] = previous;
+					if (previous != 0) divisor(_captured, 0);
+				}
 				_captured++;
 			}
+		}
+		// 步进频率是顶点输入状态的一部分。切换到常规网格、天空或粒子前清除。
+		if (_first != first) {
+			if (_first >= 0) for (i in 0...4) divisor(_first + i, 0);
+			if (first >= 0) for (i in 0...4) divisor(first + i, 1);
+			_first = first;
 		}
 		while (_enabledCount < count) _gl.enableVertexAttribArray(_enabledCount++);
 		while (_enabledCount > count) _gl.disableVertexAttribArray(--_enabledCount);
@@ -82,7 +121,12 @@ class VertexInput3D {
 			return;
 		}
 		_gl.bindBuffer(_gl.ELEMENT_ARRAY_BUFFER, _previousElements);
-		for (i in 0..._captured) _attributes[i].restore(_gl, i);
+		for (i in 0..._captured) {
+			_attributes[i].restore(_gl, i);
+			if (instancing && (_savedDivisors[i] != 0 || (_first >= 0 && i >= _first && i < _first + 4)))
+				divisor(i, _savedDivisors[i]);
+		}
+		_first = -1;
 	}
 
 	public function dispose():Void {

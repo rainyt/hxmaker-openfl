@@ -11,6 +11,18 @@ import lime.utils.Float32Array;
 
 /** 按是否有贴图、是否需要骨骼矩阵生成程序。无贴图路径不会采样。 */
 class MeshProgram3D {
+	/** 顶点流中的三行仿射变换转换为 GLSL 列向量。 */
+	private static inline var INSTANCE:String = "
+		#define INSTANCED
+		attribute vec4 aRow0;
+		attribute vec4 aRow1;
+		attribute vec4 aRow2;
+		attribute vec3 aInstanceColor;
+		mat4 instanceMatrix() {
+			return mat4(vec4(aRow0.x,aRow1.x,aRow2.x,0.0),vec4(aRow0.y,aRow1.y,aRow2.y,0.0),
+				vec4(aRow0.z,aRow1.z,aRow2.z,0.0),vec4(aRow0.w,aRow1.w,aRow2.w,1.0));
+		}
+	";
 	private static inline var VERTEX:String = "
 		attribute vec4 aVertex;
 		uniform mat4 uMVP;
@@ -18,6 +30,9 @@ class MeshProgram3D {
 		#define VARYING varying mediump
 		#else
 		#define VARYING varying
+		#endif
+		#ifdef INSTANCED
+		VARYING vec3 vInstanceColor;
 		#endif
 		#ifdef MULTI_TEXTURE
 		attribute vec3 aUV;
@@ -53,6 +68,10 @@ class MeshProgram3D {
 			          + uSkin[int(aJoints.z)] * aWeights.z + uSkin[int(aJoints.w)] * aWeights.w;
 			p = skin * p;
 			#endif
+			#ifdef INSTANCED
+			p = instanceMatrix() * p;
+			vInstanceColor = aInstanceColor;
+			#endif
 			gl_Position = uMVP * p;
 		}";
 
@@ -76,6 +95,9 @@ class MeshProgram3D {
 			gl_FragColor = vec4(rgb * vTint, 1.0);
 		}
 		#else
+		#ifdef INSTANCED
+		varying vec3 vInstanceColor;
+		#endif
 		varying float vLight;
 		uniform vec4 uColor;
 		#ifdef TEXTURED
@@ -85,6 +107,9 @@ class MeshProgram3D {
 		#endif
 		void main() {
 			vec4 color = uColor;
+			#ifdef INSTANCED
+			color.rgb *= vInstanceColor;
+			#endif
 			#ifdef TEXTURED
 			vec4 texel = texture2D(uTexture, vUV);
 			if (texel.a * uAlpha.z < uAlpha.y) discard;
@@ -113,7 +138,7 @@ class MeshProgram3D {
 	private var _depth:Bool;
 	private var _lit:Bool;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false) {
 		_gl = gl;
 		_textured = textured;
 		_depth = pass == 3;
@@ -127,8 +152,8 @@ class MeshProgram3D {
 		if (local) prefix += "#define LOCAL_LIGHTS\n";
 		if (maps) prefix += "#define SURFACE_MAPS\n";
 		try {
-			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
-			attach(gl.FRAGMENT_SHADER, prefix + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
+			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
+			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
 			gl.bindAttribLocation(_program, 0, "aVertex");
 			if (textured) gl.bindAttribLocation(_program, 1, "aUV");
 			if (joints > 0) {
@@ -136,6 +161,11 @@ class MeshProgram3D {
 				gl.bindAttribLocation(_program, textured ? 3 : 2, "aWeights");
 			}
 			if (_lit) gl.bindAttribLocation(_program, 1 + (textured ? 1 : 0) + (joints > 0 ? 2 : 0), "aNormal");
+			if (instanced) {
+				var first:Int = 1 + (textured ? 1 : 0) + (_lit ? 1 : 0);
+				for (i in 0...3) gl.bindAttribLocation(_program, first + i, "aRow" + i);
+				gl.bindAttribLocation(_program, first + 3, "aInstanceColor");
+			}
 			gl.linkProgram(_program);
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
@@ -180,6 +210,15 @@ class MeshProgram3D {
 	public inline function matrix(value:Float32Array, world:Array<Float>):Void {
 		if (_lit) _lighting.setWorld(world);
 		_gl.uniformMatrix4fv(_matrix, false, value);
+	}
+
+	/** 无硬件实例化时只替换颜色和矩阵，复用其余材质与纹理状态。 */
+	public function instanceColor(value:Material3D, data:haxe.io.Float32Array, offset:Int):Void {
+		if (_depth) return;
+		var scale:Float = (_lit ? 1 : value.alpha) / 255;
+		var c:Int = value.color;
+		_gl.uniform4f(_color, ((c >> 16) & 255) * scale * data[offset], ((c >> 8) & 255) * scale * data[offset + 1],
+			(c & 255) * scale * data[offset + 2], value.alpha);
 	}
 
 	public function material(value:Material3D, textures:TextureCache3D, frame:Int):Void {

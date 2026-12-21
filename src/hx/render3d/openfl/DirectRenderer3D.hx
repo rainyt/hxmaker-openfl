@@ -76,6 +76,13 @@ class DirectRenderer3D {
 	private var _bound:GeometryBuffer3D;
 	private var _calls:Int;
 	private var _indexedCalls:Int;
+	private var _instancedCalls:Int;
+	private var _hardwareCount:Int;
+	private var _fallbackCount:Int;
+	private var _bakedCount:Int;
+	private var _instances:InstanceStreams3D;
+	private var _hardware:Bool;
+	private var _instanceWorld:Matrix3D = new Matrix3D();
 	private var _uintIndices:Bool;
 	private var _useIndices:Bool = true;
 	private var _triangles:Int;
@@ -84,6 +91,7 @@ class DirectRenderer3D {
 	public function new(renderer:OpenGLRenderer) {
 		_gl = renderer.gl;
 		_bridge = new OpenFLRenderBridge3D(renderer);
+		_hardware = _bridge.canInstance();
 		_textures = new TextureCache3D(_gl);
 		#if lime_webgl
 		_uintIndices = Reflect.isFunction(Reflect.field(_gl, "createVertexArray")) || _gl.getExtension("OES_element_index_uint") != null;
@@ -108,6 +116,7 @@ class DirectRenderer3D {
 		}
 		_profile.begin(scene.stats.frames + 1, width, height);
 		_profile.vao = _bridge.hasVao();
+		if (_instances != null) _instances.uploaded = 0;
 		_textures.uploadBytes = 0;
 		_textures.binds = 0;
 		var oldQuadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
@@ -164,6 +173,7 @@ class DirectRenderer3D {
 		}
 		if (lit && (_environment.skyEnabled || _environment.bloomStrength > 0) && _screen == null)
 			_screen = new ScreenEffects3D(_gl, _bridge, _textures);
+		_instancedCalls = _hardwareCount = _fallbackCount = _bakedCount = 0;
 		_indexedCalls = _calls = _triangles = _gpuDraws = _cpuDraws = _multiBatches = 0;
 		_current = null;
 		_bound = null;
@@ -173,6 +183,7 @@ class DirectRenderer3D {
 			|| (scene.particles != null && scene.particles.count > 0)) submit(scene, camera);
 		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
 		for (mesh in _queue.culled) {
+			if (_instances != null && mesh.instances != null) _instances.retain(mesh.instances, _frame);
 			var mat:Material3D = mesh.material;
 			if (mat.texture != null) _textures.retain(mat.texture, _frame);
 			if (lit && mat.hasSurfaceMaps()) {
@@ -190,10 +201,11 @@ class DirectRenderer3D {
 				for (section in mesh.skinBatch.sections) retainBatch(section, cpu);
 			}
 		}
+		if (_instances != null) _instances.collect(_frame);
 		collectUnused();
 		_textures.collect(_frame);
-		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length, _textures.count, _gpuDraws,
-			_cpuDraws, _queue.opaque.length + _queue.transparent.length, _multiBatches, _indexedCalls);
+		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culledCount, _queue.transparent.length, _textures.count, _gpuDraws,
+			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
 		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
 		if (_screen != null) bytes += _screen.bytes;
@@ -201,6 +213,8 @@ class DirectRenderer3D {
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
+		_profile.instanceBytes = _instances == null ? 0 : _instances.bytes;
+		_profile.instanceUploadBytes = _instances == null ? 0 : _instances.uploaded;
 		_profile.indexBytes = _indexBytes;
 		_profile.residentVertices = _residentVertices;
 		_profile.vertexBytes = _residentBytes + streamBytes + quadBytes;
@@ -381,13 +395,21 @@ class DirectRenderer3D {
 		var textured:Bool = (mesh.material.texture != null || maps) && geometry.uvs != null && (!depth || mesh.material.alphaCutoff >= 0);
 		var multi:Bool = batch != null && batch.sections.length > 0;
 		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
+		var instanced:Bool = mesh.instances != null && _hardware;
+		if (instanced) variant += 128;
 		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0);
 		var program:MeshProgram3D = _programs[variant];
 		if (program == null) {
 			try {
-				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps);
+				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced);
 				_programs[variant] = program;
 			} catch (error:Dynamic) {
+				if (instanced) {
+					trace("[hxmaker] 硬件实例着色器不可用，改为逐实例提交：" + error);
+					_hardware = false;
+					drawMesh(mesh);
+					return;
+				}
 				if (depth) throw error;
 				if (multi && length == 0) {
 					trace("[hxmaker] 多纹理程序不可用，改用同材质合批：" + error);
@@ -412,6 +434,7 @@ class DirectRenderer3D {
 				return;
 			}
 		}
+		var attributes:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0);
 		if (_current != program) {
 			#if hxmaker_3d_profile
 			_profile.programBinds++;
@@ -420,7 +443,7 @@ class DirectRenderer3D {
 			_current = program;
 			_bound = null;
 			_material = null;
-			_bridge.layout(1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0));
+			_bridge.layout(attributes, instanced);
 		}
 		var cpu:Bool = binding != null && !gpu;
 		var partCount:Int = length > 0 ? length : batch == null ? 1 : batch.parts.length;
@@ -472,11 +495,8 @@ class DirectRenderer3D {
 			_gl.bufferSubData(_gl.ARRAY_BUFFER, 0, buffer.dynamicData);
 			buffer.version = binding.skin.version;
 		}
-		var world:Array<Float> = mesh.updateWorld().rawData;
-		_mvp.copyRawDataFrom(world);
-		_mvp.append(depth ? _lighting.lightVP : _viewProjection);
-		for (i in 0...16) _values[i] = _mvp.rawData[i];
-		program.matrix(_values, world);
+		var world:Matrix3D = mesh.updateWorld();
+		var projection:Matrix3D = depth ? _lighting.lightVP : _viewProjection;
 		if (multi && !depth) {
 			program.materials(batch.materials);
 			for (slot in 0...batch.materials.length) _textures.bind(batch.materials[slot].texture, _frame, slot);
@@ -488,19 +508,57 @@ class DirectRenderer3D {
 		}
 		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
 		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
-		if (buffer.elements != null) {
-			_gl.drawElements(_gl.TRIANGLES, count, buffer.indexSize == 2 ? _gl.UNSIGNED_SHORT : _gl.UNSIGNED_INT, start * buffer.indexSize);
-			if (!depth) _indexedCalls++;
-		} else _gl.drawArrays(_gl.TRIANGLES, start, count);
+		var copies:Int = mesh.instances == null ? 1 : mesh.instances.count;
+		var calls:Int = 1;
+		if (instanced) {
+			if (_instances == null) _instances = new InstanceStreams3D(_gl);
+			_instances.bind(mesh.instances, attributes, _frame);
+			setMatrices(program, world, projection);
+			_bridge.drawInstances(count, buffer.indexSize, copies);
+			if (!depth) {
+				_instancedCalls++;
+				_hardwareCount += copies;
+			}
+		} else if (mesh.instances != null) {
+			// 兼容路径只复用一个临时矩阵，保持每个实例的颜色与变换。
+			for (id in 0...copies) {
+				mesh.instances.getTransformAt(id, _instanceWorld);
+				_instanceWorld.append(world);
+				setMatrices(program, _instanceWorld, projection);
+				program.instanceColor(mesh.material, mesh.instances.values, id * 16 + 12);
+				drawRange(buffer, start, count);
+			}
+			_material = null;
+			calls = copies;
+			if (!depth) _fallbackCount += copies;
+		} else {
+			setMatrices(program, world, projection);
+			drawRange(buffer, start, count);
+			if (!depth && mesh.sourceCount > 1) _bakedCount++;
+		}
 		if (depth) {
 			#if hxmaker_3d_profile
-			_profile.shadowTriangles += Std.int(count / 3);
+			_profile.shadowTriangles += Std.int(count / 3) * copies;
 			#end
-			_shadowCalls++;
+			_shadowCalls += calls;
 			return;
 		}
-		_calls++;
-		_triangles += Std.int(count / 3);
+		if (buffer.elements != null) _indexedCalls += calls;
+		_calls += calls;
+		_triangles += Std.int(count / 3) * copies;
+	}
+
+	private inline function drawRange(buffer:GeometryBuffer3D, start:Int, count:Int):Void {
+		if (buffer.elements != null)
+			_gl.drawElements(_gl.TRIANGLES, count, buffer.indexSize == 2 ? _gl.UNSIGNED_SHORT : _gl.UNSIGNED_INT, start * buffer.indexSize);
+		else _gl.drawArrays(_gl.TRIANGLES, start, count);
+	}
+
+	private inline function setMatrices(program:MeshProgram3D, world:Matrix3D, projection:Matrix3D):Void {
+		_mvp.copyRawDataFrom(world.rawData);
+		_mvp.append(projection);
+		for (i in 0...16) _values[i] = _mvp.rawData[i];
+		program.matrix(_values, world.rawData);
 	}
 
 	/** 首次上传时按布局直接写入最终交错缓冲，不创建合并后的场景对象或网格副本。 */
@@ -606,6 +664,7 @@ class DirectRenderer3D {
 			#if hxmaker_3d_profile
 			if (_gpuTimer != null) _gpuTimer.dispose();
 			#end
+			if (_instances != null) _instances.collect(-1);
 			_bridge.dispose();
 			if (_particles != null) _particles.dispose();
 			if (_screen != null) _screen.dispose();
