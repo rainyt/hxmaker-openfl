@@ -57,6 +57,9 @@ class SunShadow3D {
 		_valid = false;
 		if (dirty) {
 			bridge.target(map.framebuffer, size, size);
+			#if hxmaker_3d_profile
+			bridge.stateQueries++;
+			#end
 			_clear = _gl.getParameter(_gl.COLOR_CLEAR_VALUE);
 			_gl.clearColor(1, 1, 1, 1);
 			_gl.clear(_gl.COLOR_BUFFER_BIT | _gl.DEPTH_BUFFER_BIT);

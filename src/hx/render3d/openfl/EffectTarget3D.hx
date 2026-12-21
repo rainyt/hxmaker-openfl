@@ -19,6 +19,9 @@ class EffectTarget3D {
 		_gl = gl;
 		this.width = width;
 		this.height = height;
+		#if hxmaker_3d_profile
+		if (depth) bridge.stateQueries++;
+		#end
 		var previous:GLRenderbuffer = depth ? gl.getParameter(gl.RENDERBUFFER_BINDING) : null;
 		try {
 			texture = gl.createTexture();

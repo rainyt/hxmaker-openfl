@@ -24,6 +24,7 @@ class VertexInput3D {
 	private var _enabledCount:Int = 0;
 
 	#if hxmaker_3d_profile
+	public var queries:Int = 0;
 	public inline function hasVao():Bool return _vao != null;
 	#end
 	public function new(gl:WebGLRenderContext) {
@@ -64,6 +65,9 @@ class VertexInput3D {
 	}
 
 	public function capture():Void {
+		#if hxmaker_3d_profile
+		queries = 1;
+		#end
 		if (_vao != null) {
 			// WebGL 2 与 OES 扩展使用相同的绑定枚举。
 			#if (lime_opengl || lime_opengles)
@@ -87,6 +91,9 @@ class VertexInput3D {
 			while (_captured < count) {
 				if (_captured == _attributes.length) _attributes.push(new AttributeState3D());
 				_attributes[_captured].capture(_gl, _captured);
+				#if hxmaker_3d_profile
+				queries += _attributes[_captured].queryCount() + (instancing ? 1 : 0);
+				#end
 				if (instancing) {
 					var previous:Int = _gl.getVertexAttrib(_captured, 0x88FE);
 					_savedDivisors[_captured] = previous;
@@ -172,6 +179,10 @@ private class AttributeState3D {
 		_stride = _gl.getVertexAttrib(index, _gl.VERTEX_ATTRIB_ARRAY_STRIDE);
 		_offset = _gl.getVertexAttribOffset(index, _gl.VERTEX_ATTRIB_ARRAY_POINTER);
 	}
+
+	#if hxmaker_3d_profile
+	public inline function queryCount():Int return _buffer == null ? 2 : 7;
+	#end
 
 	public function restore(_gl:WebGLRenderContext, index:Int):Void {
 		if (_buffer != null) {

@@ -38,7 +38,7 @@ class InstanceStreams3D {
 			var values:Float32Array = new Float32Array(data.values.length);
 			for (i in 0...(data.count * 16)) values[i] = data.values[i];
 			#end
-			entry = {source:data, handle:handle, values:values, version:data.version, lastFrame:frame};
+			entry = {source:data, handle:handle, values:values, version:data.version, lastFrame:frame, keepFrame:-1, createdFrame:frame, byteSize:data.capacity * 64.0};
 			_entries.set(data, entry);
 			_resident.push(entry);
 			_gl.bindBuffer(_gl.ARRAY_BUFFER, handle);
@@ -79,14 +79,18 @@ class InstanceStreams3D {
 
 	public function retain(data:InstanceData3D, frame:Int):Void {
 		var entry:InstanceStream = _entries.get(data);
-		if (entry != null) entry.lastFrame = frame;
+		if (entry != null) entry.keepFrame = frame;
+	}
+
+	public function track(residency:GpuResidency3D):Void {
+		for (entry in _resident) residency.track(entry, entry.source);
 	}
 
 	public function collect(frame:Int):Void {
 		var i:Int = _resident.length;
 		while (i > 0) {
 			var entry:InstanceStream = _resident[--i];
-			if (entry.lastFrame == frame) continue;
+			if (frame >= 0 && (entry.lastFrame == frame || entry.keepFrame == frame)) continue;
 			_gl.deleteBuffer(entry.handle);
 			#if hxmaker_3d_profile
 			bytes -= entry.source.capacity * 64.0;
@@ -99,9 +103,9 @@ class InstanceStreams3D {
 }
 
 private typedef InstanceStream = {
+	> GpuResidency3D.Resident3D,
 	var source:InstanceData3D;
 	var handle:GLBuffer;
 	var values:Float32Array;
 	var version:Int;
-	var lastFrame:Int;
 }

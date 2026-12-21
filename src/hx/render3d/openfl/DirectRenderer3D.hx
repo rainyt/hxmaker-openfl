@@ -72,6 +72,7 @@ class DirectRenderer3D {
 	private var _mvp:Matrix3D = new Matrix3D();
 	private var _values:Float32Array = new Float32Array(16);
 	private var _buffers:ObjectMap<{}, GeometryBuffer3D> = new ObjectMap();
+	private var _residency:GpuResidency3D;
 	private var _resident:Array<GeometryBuffer3D> = [];
 	private var _bound:GeometryBuffer3D;
 	private var _calls:Int;
@@ -117,6 +118,7 @@ class DirectRenderer3D {
 		_profile.begin(scene.stats.frames + 1, width, height);
 		_profile.vao = _bridge.hasVao();
 		if (_instances != null) _instances.uploaded = 0;
+		_textures.stateQueries = 0;
 		_textures.uploadBytes = 0;
 		_textures.binds = 0;
 		var oldQuadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
@@ -137,6 +139,7 @@ class DirectRenderer3D {
 			for (entry in _resident) releaseGeometry(entry);
 			_buffers.clear();
 			#if hxmaker_3d_profile
+			_profile.releasedResources += _resident.length;
 			_residentBytes = _indexBytes = 0;
 			_residentVertices = 0;
 			#end
@@ -181,38 +184,44 @@ class DirectRenderer3D {
 		_frame++;
 		if (_queue.opaque.length + _queue.transparent.length > 0 || (lit && _environment.skyEnabled)
 			|| (scene.particles != null && scene.particles.count > 0)) submit(scene, camera);
-		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
-		for (mesh in _queue.culled) {
-			if (_instances != null && mesh.instances != null) _instances.retain(mesh.instances, _frame);
-			var mat:Material3D = mesh.material;
-			if (mat.texture != null) _textures.retain(mat.texture, _frame);
-			if (lit && mat.hasSurfaceMaps()) {
-				if (mat.metallicRoughnessTexture != null) _textures.retain(mat.metallicRoughnessTexture, _frame);
-				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
-				if (mat.emissiveTexture != null) _textures.retain(mat.emissiveTexture, _frame);
-			}
-			var key:{} = mesh.geometry;
-			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
-			var buffer:GeometryBuffer3D = _buffers.get(key);
-			if (buffer != null) buffer.lastFrame = _frame;
-			if (mesh.skinBatch != null && mesh.batchIndex == 0 && scene.batchMode != OFF) {
-				var cpu:Bool = !canSkin(mesh.skinBinding);
-				retainBatch(mesh.skinBatch, cpu);
-				for (section in mesh.skinBatch.sections) retainBatch(section, cpu);
-			}
+		#if hxmaker_3d_profile
+		var cacheStart:Float = RenderProfile3D.now();
+		#end
+		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
+		if (_screen != null) bytes += _screen.bytes;
+		if (scene.gpuCache == null) retainCulled(scene, lit);
+		#if !hxmaker_3d_profile
+		if (scene.gpuCache != null) {
+		#end
+			if (_residency == null) _residency = new GpuResidency3D();
+			_residency.begin(_frame, scene.gpuCache, scene.stats);
+			for (item in _resident) _residency.track(item, item.key);
+			if (_instances != null) _instances.track(_residency);
+			_textures.track(_residency);
+			var reserved:Float = bytes;
+			if (_screen != null) reserved += _screen.bufferBytes();
+			if (_particles != null) reserved += _particles.bufferBytes();
+			#if hxmaker_3d_profile
+			_profile.beforeCollectionBytes = reserved + _residentBytes + _indexBytes + _textures.residentBytes + (_instances == null ? 0 : _instances.bytes);
+			#end
+			_residency.finish(scene.stats, reserved);
+		#if !hxmaker_3d_profile
+		} else if (_residency != null) {
+			_residency = null;
+			scene.stats.recordResidency(0, 0, 0, 0, 0, 0);
 		}
+		#end
 		if (_instances != null) _instances.collect(_frame);
 		collectUnused();
 		_textures.collect(_frame);
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culledCount, _queue.transparent.length, _textures.count, _gpuDraws,
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
-		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
-		if (_screen != null) bytes += _screen.bytes;
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _bloomError ?? _particleError, _particleCalls);
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
+		_profile.residencyMs = RenderProfile3D.now() - cacheStart;
 		_profile.instanceBytes = _instances == null ? 0 : _instances.bytes;
 		_profile.instanceUploadBytes = _instances == null ? 0 : _instances.uploaded;
 		_profile.indexBytes = _indexBytes;
@@ -228,11 +237,34 @@ class DirectRenderer3D {
 		#end
 	}
 
+	private function retainCulled(scene:Scene3D, lit:Bool):Void {
+		// 保留已上传且仅因离开视锥而被剔除的缓冲，避免来回移动相机时反复上传。
+		for (mesh in _queue.culled) {
+			if (_instances != null && mesh.instances != null) _instances.retain(mesh.instances, _frame);
+			var mat:Material3D = mesh.material;
+			if (mat.texture != null) _textures.retain(mat.texture, _frame);
+			if (lit && mat.hasSurfaceMaps()) {
+				if (mat.metallicRoughnessTexture != null) _textures.retain(mat.metallicRoughnessTexture, _frame);
+				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
+				if (mat.emissiveTexture != null) _textures.retain(mat.emissiveTexture, _frame);
+			}
+			var key:{} = mesh.geometry;
+			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
+			var buffer:GeometryBuffer3D = _buffers.get(key);
+			if (buffer != null) buffer.keepFrame = _frame;
+			if (mesh.skinBatch != null && mesh.batchIndex == 0 && scene.batchMode != OFF) {
+				var cpu:Bool = !canSkin(mesh.skinBinding);
+				retainBatch(mesh.skinBatch, cpu);
+				for (section in mesh.skinBatch.sections) retainBatch(section, cpu);
+			}
+		}
+	}
+
 	private function retainBatch(batch:SkinBatch3D, cpu:Bool):Void {
 		var key:{} = batch.layout;
 		if (cpu) key = batch;
 		var buffer:GeometryBuffer3D = _buffers.get(key);
-		if (buffer != null) buffer.lastFrame = _frame;
+		if (buffer != null) buffer.keepFrame = _frame;
 	}
 
 	private function submit(scene:Scene3D, camera:Camera3D):Void {
@@ -340,6 +372,7 @@ class DirectRenderer3D {
 		_bridge.restore();
 		#if hxmaker_3d_profile
 		_profile.stateMs += RenderProfile3D.now() - mark;
+		_profile.stateQueries = _bridge.queries() + _textures.stateQueries;
 		#end
 	}
 
@@ -612,6 +645,7 @@ class DirectRenderer3D {
 		if (handle == null) throw "无法创建三维顶点缓冲";
 		var buffer:GeometryBuffer3D = {
 			key: key, handle: handle, lastFrame: _frame, stride: stride, count: count,
+			createdFrame: _frame, keepFrame: -1, byteSize: values.length * 4.0 + count * 1.0 * indexSize,
 			elements: null, indexSize: indexSize, vertexCount: vertexCount, expanded: expanded,
 			dynamicData: cpu ? values : null, version: cpu ? mesh.skinBinding.skin.version : -1
 		};
@@ -646,7 +680,7 @@ class DirectRenderer3D {
 		var i:Int = _resident.length;
 		while (i > 0) {
 			var buffer:GeometryBuffer3D = _resident[--i];
-			if (buffer.lastFrame == _frame) continue;
+			if (buffer.lastFrame == _frame || buffer.keepFrame == _frame) continue;
 			#if hxmaker_3d_profile
 			_residentBytes -= buffer.vertexCount * buffer.stride * 4.0;
 			_residentVertices -= buffer.vertexCount;
@@ -682,6 +716,7 @@ class DirectRenderer3D {
 }
 
 private typedef GeometryBuffer3D = {
+	> GpuResidency3D.Resident3D,
 	var key:{};
 	var stride:Int;
 	var count:Int;
@@ -692,5 +727,4 @@ private typedef GeometryBuffer3D = {
 	var indexSize:Int;
 	var vertexCount:Int;
 	var expanded:Bool;
-	var lastFrame:Int;
 }

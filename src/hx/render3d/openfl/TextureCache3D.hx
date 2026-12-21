@@ -22,8 +22,10 @@ class TextureCache3D {
 	public var residentBytes(default, null):Float = 0;
 	public var uploadBytes:Float = 0;
 	public var binds:Int = 0;
+	public var stateQueries:Int = 0;
+	#end
 	
-	/** 只在创建、释放时计算 RGBA8 纹理的完整 Mipmap 链。 */
+	/** 只在创建时计算 RGBA8 纹理的完整 Mipmap 链。 */
 	private function storage(texture:Texture3D):Float {
 		var w:Int = texture.width, h:Int = texture.height;
 		var bytes:Float = w * 4.0 * h;
@@ -36,7 +38,6 @@ class TextureCache3D {
 		}
 		return bytes;
 	}
-	#end
 	public var count(get, never):Int;
 
 	public function new(gl:WebGLRenderContext) {
@@ -64,6 +65,8 @@ class TextureCache3D {
 	private function activate(slot:Int):Void {
 		#if hxmaker_3d_profile
 		binds++;
+		if (_captured == 0) stateQueries++;
+		if ((_mask & (1 << slot)) == 0) stateQueries++;
 		#end
 		if (_captured == 0) _active = _gl.getParameter(_gl.ACTIVE_TEXTURE);
 		// 阴影使用高槽位，按实际访问记录，避免查询中间未使用的纹理槽。
@@ -82,18 +85,18 @@ class TextureCache3D {
 			if (texture.width > _maxSize || texture.height > _maxSize) throw "模型贴图超过设备尺寸上限";
 			var handle:GLTexture = _gl.createTexture();
 			if (handle == null) throw "无法创建三维贴图";
-			entry = {source: texture, handle: handle, frame: frame};
+			entry = {source: texture, handle: handle, lastFrame: frame, keepFrame: -1, createdFrame: frame, byteSize: storage(texture)};
 			_entries.set(texture, entry);
 			_resident.push(entry);
 			_gl.bindTexture(_gl.TEXTURE_2D, handle);
 			upload(texture);
 			#if hxmaker_3d_profile
-			residentBytes += storage(texture);
+			residentBytes += entry.byteSize;
 			uploadBytes += texture.width * 4.0 * texture.height;
 			#end
 		} else {
 			_gl.bindTexture(_gl.TEXTURE_2D, entry.handle);
-			entry.frame = frame;
+			entry.lastFrame = frame;
 		}
 		_bound[slot] = texture;
 	}
@@ -107,6 +110,9 @@ class TextureCache3D {
 		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_MAG_FILTER, texture.linear ? _gl.LINEAR : _gl.NEAREST);
 		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_S, pot ? texture.wrapU : _gl.CLAMP_TO_EDGE);
 		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_T, pot ? texture.wrapV : _gl.CLAMP_TO_EDGE);
+		#if hxmaker_3d_profile
+		stateQueries += #if lime_webgl 3 #else 1 #end;
+		#end
 		var alignment:Int = _gl.getParameter(_gl.UNPACK_ALIGNMENT);
 		#if lime_webgl
 		var flip:Bool = _gl.getParameter(_gl.UNPACK_FLIP_Y_WEBGL);
@@ -147,16 +153,20 @@ class TextureCache3D {
 
 	public function retain(texture:Texture3D, frame:Int):Void {
 		var entry:TextureEntry3D = _entries.get(texture);
-		if (entry != null) entry.frame = frame;
+		if (entry != null) entry.keepFrame = frame;
+	}
+
+	public function track(residency:GpuResidency3D):Void {
+		for (entry in _resident) residency.track(entry, entry.source);
 	}
 
 	public function collect(frame:Int):Void {
 		var i:Int = _resident.length;
 		while (i > 0) {
 			var entry:TextureEntry3D = _resident[--i];
-			if (entry.frame == frame) continue;
+			if (frame >= 0 && (entry.lastFrame == frame || entry.keepFrame == frame)) continue;
 			#if hxmaker_3d_profile
-			residentBytes -= storage(entry.source);
+			residentBytes -= entry.byteSize;
 			#end
 			_gl.deleteTexture(entry.handle);
 			_entries.remove(entry.source);
@@ -167,7 +177,7 @@ class TextureCache3D {
 }
 
 private typedef TextureEntry3D = {
+	> GpuResidency3D.Resident3D,
 	var source:Texture3D;
 	var handle:GLTexture;
-	var frame:Int;
 }

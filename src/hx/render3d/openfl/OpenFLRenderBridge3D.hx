@@ -30,6 +30,7 @@ class OpenFLRenderBridge3D {
 	private var _cull:Bool;
 	private var _transparent:Bool = false;
 	private var _offscreen:Bool = false;
+	private var _targetCaptured:Bool = false;
 	private var _previousTarget:GLFramebuffer;
 	private var _scissor:Bool;
 	private var _drawTarget:Int;
@@ -83,6 +84,9 @@ class OpenFLRenderBridge3D {
 		_cull = state.__enableGLCullFace;
 		_depthWrite = _context.__state.depthMask;
 		_compare = _context.__state.depthCompareMode;
+		#if hxmaker_3d_profile
+		stateQueries = 3;
+		#end
 		_program = _gl.getParameter(_gl.CURRENT_PROGRAM);
 		_arrayBuffer = _gl.getParameter(_gl.ARRAY_BUFFER_BINDING);
 		_depthClear = _gl.getParameter(_gl.DEPTH_CLEAR_VALUE);
@@ -133,7 +137,14 @@ class OpenFLRenderBridge3D {
 	/** 只替换绘制目标，WebGL 2 的读取目标保持不变。 */
 	public function target(framebuffer:GLFramebuffer, width:Int, height:Int):Void {
 		if (!_offscreen) {
-			_previousTarget = _gl.getParameter(_gl.FRAMEBUFFER_BINDING);
+			// 同一绘制回调的阴影和泛光共享主目标，跨回调不复用外部 GL 状态。
+			if (!_targetCaptured) {
+				#if hxmaker_3d_profile
+				stateQueries++;
+				#end
+				_previousTarget = _gl.getParameter(_gl.FRAMEBUFFER_BINDING);
+				_targetCaptured = true;
+			}
 			_scissor = _context.__contextState.__enableGLScissorTest;
 			_offscreen = true;
 			_context.__setGLScissorTest(false);
@@ -148,7 +159,6 @@ class OpenFLRenderBridge3D {
 		_context.__setGLScissorTest(_scissor);
 		_renderer.setViewport();
 		_offscreen = false;
-		_previousTarget = null;
 	}
 
 	public function sky(enabled:Bool):Void {
@@ -175,6 +185,8 @@ class OpenFLRenderBridge3D {
 	public function restore():Void {
 		if (_gl.isContextLost()) return;
 		mainTarget();
+		_targetCaptured = false;
+		_previousTarget = null;
 		if (_transparent) {
 			_context.setBlendFactorsSeparate(_srcRGB, _dstRGB, _srcAlpha, _dstAlpha);
 			_context.__flushGLBlend();
@@ -195,6 +207,8 @@ class OpenFLRenderBridge3D {
 	}
 
 	#if hxmaker_3d_profile
+	public var stateQueries:Int = 0;
+	public inline function queries():Int return stateQueries + _input.queries;
 	public inline function hasVao():Bool return _input.hasVao();
 	#end
 	public function dispose():Void {
