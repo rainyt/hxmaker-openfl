@@ -18,6 +18,8 @@ import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import hx.animation3d.SkinBinding3D;
 import lime.utils.Float32Array;
+import lime.utils.UInt16Array;
+import lime.utils.UInt32Array;
 import openfl.display.OpenGLRenderer;
 
 /** 主帧缓冲前向绘制，两个队列共享着色器和矩阵暂存区。 */
@@ -26,6 +28,8 @@ class DirectRenderer3D {
 	private var _profile:RenderProfile3D;
 	private var _gpuTimer:GpuTimer3D;
 	private var _residentBytes:Float = 0;
+	private var _indexBytes:Float = 0;
+	private var _residentVertices:Int = 0;
 	#end
 	private var _gl:WebGLRenderContext;
 	private var _bridge:OpenFLRenderBridge3D;
@@ -71,6 +75,9 @@ class DirectRenderer3D {
 	private var _resident:Array<GeometryBuffer3D> = [];
 	private var _bound:GeometryBuffer3D;
 	private var _calls:Int;
+	private var _indexedCalls:Int;
+	private var _uintIndices:Bool;
+	private var _useIndices:Bool = true;
 	private var _triangles:Int;
 	private var _frame:Int = 0;
 
@@ -78,6 +85,12 @@ class DirectRenderer3D {
 		_gl = renderer.gl;
 		_bridge = new OpenFLRenderBridge3D(renderer);
 		_textures = new TextureCache3D(_gl);
+		#if lime_webgl
+		_uintIndices = Reflect.isFunction(Reflect.field(_gl, "createVertexArray")) || _gl.getExtension("OES_element_index_uint") != null;
+		#else
+		var version:String = Std.string(_gl.getParameter(_gl.VERSION));
+		_uintIndices = version.indexOf("OpenGL ES 2") < 0 || _gl.getExtension("GL_OES_element_index_uint") != null;
+		#end
 		_vectors = _gl.getParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS);
 		_slots = _gl.getParameter(_gl.MAX_TEXTURE_IMAGE_UNITS);
 		_multiAvailable = _slots >= SkinBatch3D.MAX_SLOTS;
@@ -110,14 +123,16 @@ class DirectRenderer3D {
 		}
 		_cached = false;
 		var lit:Bool = _environment != null && !_lightDisabled;
-		if (lit != _withNormals) {
+		if (lit != _withNormals || _useIndices != scene.useIndices) {
 			// 切换布局时只保留一种交错格式，未开启光照的场景不增加法线带宽。
-			for (entry in _resident) _gl.deleteBuffer(entry.handle);
+			for (entry in _resident) releaseGeometry(entry);
 			_buffers.clear();
 			#if hxmaker_3d_profile
-			_residentBytes = 0;
+			_residentBytes = _indexBytes = 0;
+			_residentVertices = 0;
 			#end
 			_resident.resize(0);
+			_useIndices = scene.useIndices;
 			_withNormals = lit;
 		}
 		_jointLimit = _gpuDisabled ? 0 : Std.int(Math.min(64, Math.max(0, (_vectors - (lit ? 28 : 8)) / 4)));
@@ -149,7 +164,7 @@ class DirectRenderer3D {
 		}
 		if (lit && (_environment.skyEnabled || _environment.bloomStrength > 0) && _screen == null)
 			_screen = new ScreenEffects3D(_gl, _bridge, _textures);
-		_calls = _triangles = _gpuDraws = _cpuDraws = _multiBatches = 0;
+		_indexedCalls = _calls = _triangles = _gpuDraws = _cpuDraws = _multiBatches = 0;
 		_current = null;
 		_bound = null;
 		_material = null;
@@ -178,7 +193,7 @@ class DirectRenderer3D {
 		collectUnused();
 		_textures.collect(_frame);
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culled.length, _queue.transparent.length, _textures.count, _gpuDraws,
-			_cpuDraws, _queue.opaque.length + _queue.transparent.length, _multiBatches);
+			_cpuDraws, _queue.opaque.length + _queue.transparent.length, _multiBatches, _indexedCalls);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
 		var bytes:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width * _shadow.map.height * 6;
 		if (_screen != null) bytes += _screen.bytes;
@@ -186,6 +201,8 @@ class DirectRenderer3D {
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
+		_profile.indexBytes = _indexBytes;
+		_profile.residentVertices = _residentVertices;
 		_profile.vertexBytes = _residentBytes + streamBytes + quadBytes;
 		_profile.vertexUploadBytes += quadBytes - oldQuadBytes + (_particleCalls == 0 ? 0 : streamBytes);
 		_profile.textureBytes = _textures.residentBytes;
@@ -423,6 +440,7 @@ class DirectRenderer3D {
 		if (_bound != buffer) {
 			_bound = buffer;
 			buffer.lastFrame = _frame;
+			if (buffer.elements != null) _gl.bindBuffer(_gl.ELEMENT_ARRAY_BUFFER, buffer.elements);
 			var stride:Int = buffer.stride * 4;
 			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, stride, 0);
 			if (textured) _gl.vertexAttribPointer(1, multi ? 3 : 2, _gl.FLOAT, false, stride, 16);
@@ -439,11 +457,13 @@ class DirectRenderer3D {
 				var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 				var vertices:Array<Float> = member.skinBinding.vertices();
 				var normals:Array<Float> = _withNormals ? member.skinBinding.normals() : null;
-				for (i in 0...member.geometry.vertexCount) {
-					var src:Int = i * 4;
+				var n:Int = buffer.expanded ? member.geometry.elementCount : member.geometry.vertexCount;
+				for (i in 0...n) {
+					var id:Int = buffer.expanded ? member.geometry.indexAt(i) : i;
+					var src:Int = id * 4;
 					for (j in 0...3) buffer.dynamicData[dst + j] = vertices[src + j];
 					dst += buffer.stride;
-					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst - 3 + j] = normals[i * 3 + j];
+					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst - 3 + j] = normals[id * 3 + j];
 				}
 			}
 			#if hxmaker_3d_profile
@@ -468,7 +488,10 @@ class DirectRenderer3D {
 		}
 		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
 		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
-		_gl.drawArrays(_gl.TRIANGLES, start, count);
+		if (buffer.elements != null) {
+			_gl.drawElements(_gl.TRIANGLES, count, buffer.indexSize == 2 ? _gl.UNSIGNED_SHORT : _gl.UNSIGNED_INT, start * buffer.indexSize);
+			if (!depth) _indexedCalls++;
+		} else _gl.drawArrays(_gl.TRIANGLES, start, count);
 		if (depth) {
 			#if hxmaker_3d_profile
 			_profile.shadowTriangles += Std.int(count / 3);
@@ -484,8 +507,18 @@ class DirectRenderer3D {
 	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool):GeometryBuffer3D {
 		var geometry:Geometry3D = mesh.geometry;
 		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0);
-		var count:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
-		var values:Float32Array = new Float32Array(count * stride);
+		var count:Int = batch == null ? geometry.elementCount : batch.layout.elementCount;
+		var unique:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
+		var hasIndices:Bool = batch == null ? geometry.indexed : batch.layout.indexed;
+		// 0xffff 保留给图元重启。缺少 32 位索引支持时在上传阶段按原顺序展开。
+		var indexed:Bool = hasIndices && _useIndices && (unique <= 65535 || _uintIndices);
+		var expanded:Bool = hasIndices && !indexed;
+		var indexSize:Int = !indexed ? 0 : unique <= 65535 ? 2 : 4;
+		var shortIndices:UInt16Array = indexSize == 2 ? new UInt16Array(count) : null;
+		var longIndices:UInt32Array = indexSize == 4 ? new UInt32Array(count) : null;
+		var base:Int = 0, cursor:Int = 0;
+		var vertexCount:Int = expanded ? count : unique;
+		var values:Float32Array = new Float32Array(vertexCount * stride);
 		var offset:Int = 0;
 		var partCount:Int = batch == null ? 1 : batch.parts.length;
 		for (part in 0...partCount) {
@@ -496,7 +529,17 @@ class DirectRenderer3D {
 			var vertices:Array<Float> = cpu ? member.skinBinding.vertices() : source.getVertexData();
 			var normals:Array<Float> = _withNormals ? (cpu ? member.skinBinding.normals() : source.normals()) : null;
 			var slot:Int = multi ? batch.layout.slots[part] : 0;
-			for (i in 0...source.vertexCount) {
+			if (indexed) {
+				for (j in 0...source.elementCount) {
+					var localId:Int = base + source.indexAt(j);
+					if (indexSize == 2) shortIndices[cursor++] = localId;
+					else longIndices[cursor++] = localId;
+				}
+				base += source.vertexCount;
+			}
+			var n:Int = expanded ? source.elementCount : source.vertexCount;
+			for (v in 0...n) {
+				var i:Int = expanded ? source.indexAt(v) : v;
 				for (j in 0...4) values[offset++] = vertices[i * 4 + j];
 				if (uv != null) {
 					values[offset++] = uv[i * 2];
@@ -511,17 +554,33 @@ class DirectRenderer3D {
 		if (handle == null) throw "无法创建三维顶点缓冲";
 		var buffer:GeometryBuffer3D = {
 			key: key, handle: handle, lastFrame: _frame, stride: stride, count: count,
+			elements: null, indexSize: indexSize, vertexCount: vertexCount, expanded: expanded,
 			dynamicData: cpu ? values : null, version: cpu ? mesh.skinBinding.skin.version : -1
 		};
 		_resident.push(buffer);
 		_buffers.set(key, buffer);
 		_gl.bindBuffer(_gl.ARRAY_BUFFER, handle);
 		#if hxmaker_3d_profile
+		_residentVertices += vertexCount;
+		_indexBytes += count * indexSize;
+		_profile.indexUploadBytes += count * indexSize;
 		_profile.vertexUploadBytes += values.length * 4.0;
 		_residentBytes += values.length * 4.0;
 		#end
 		_gl.bufferData(_gl.ARRAY_BUFFER, values, cpu ? _gl.DYNAMIC_DRAW : _gl.STATIC_DRAW);
+		if (indexed) {
+			buffer.elements = _gl.createBuffer();
+			if (buffer.elements == null) throw "无法创建三维索引缓冲";
+			_gl.bindBuffer(_gl.ELEMENT_ARRAY_BUFFER, buffer.elements);
+			if (indexSize == 2) _gl.bufferData(_gl.ELEMENT_ARRAY_BUFFER, shortIndices, _gl.STATIC_DRAW);
+			else _gl.bufferData(_gl.ELEMENT_ARRAY_BUFFER, longIndices, _gl.STATIC_DRAW);
+		}
 		return buffer;
+	}
+
+	private inline function releaseGeometry(buffer:GeometryBuffer3D):Void {
+		if (buffer.elements != null) _gl.deleteBuffer(buffer.elements);
+		_gl.deleteBuffer(buffer.handle);
 	}
 
 	/** 共享网格按最后可见帧回收。倒序交换删除，不在每帧创建迭代器。 */
@@ -531,9 +590,11 @@ class DirectRenderer3D {
 			var buffer:GeometryBuffer3D = _resident[--i];
 			if (buffer.lastFrame == _frame) continue;
 			#if hxmaker_3d_profile
-			_residentBytes -= buffer.count * buffer.stride * 4.0;
+			_residentBytes -= buffer.vertexCount * buffer.stride * 4.0;
+			_residentVertices -= buffer.vertexCount;
+			_indexBytes -= buffer.count * buffer.indexSize;
 			#end
-			_gl.deleteBuffer(buffer.handle);
+			releaseGeometry(buffer);
 			_buffers.remove(buffer.key);
 			var last:GeometryBuffer3D = _resident.pop();
 			if (i < _resident.length) _resident[i] = last;
@@ -549,7 +610,7 @@ class DirectRenderer3D {
 			if (_particles != null) _particles.dispose();
 			if (_screen != null) _screen.dispose();
 			if (_shadow != null) _shadow.dispose();
-			for (buffer in _resident) _gl.deleteBuffer(buffer.handle);
+			for (buffer in _resident) releaseGeometry(buffer);
 			_textures.collect(-1);
 			for (program in _programs) if (program != null) program.dispose();
 		}
@@ -568,5 +629,9 @@ private typedef GeometryBuffer3D = {
 	var dynamicData:Float32Array;
 	var version:Int;
 	var handle:GLBuffer;
+	var elements:GLBuffer;
+	var indexSize:Int;
+	var vertexCount:Int;
+	var expanded:Bool;
 	var lastFrame:Int;
 }

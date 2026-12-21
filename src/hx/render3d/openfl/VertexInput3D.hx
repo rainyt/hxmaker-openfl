@@ -14,6 +14,7 @@ class VertexInput3D {
 	private var _vao:GLVertexArrayObject;
 	private var _previous:GLVertexArrayObject;
 	private var _attributes:Array<AttributeState3D> = [];
+	private var _previousElements:GLBuffer;
 	private var _captured:Int = 0;
 	private var _enabledCount:Int = 0;
 
@@ -47,6 +48,8 @@ class VertexInput3D {
 			#end
 			return;
 		}
+		// 索引缓冲属于 VAO。未隔离顶点输入时必须恢复 OpenFL 的原绑定。
+		_previousElements = _gl.getParameter(_gl.ELEMENT_ARRAY_BUFFER_BINDING);
 		_captured = 0;
 	}
 
@@ -78,6 +81,7 @@ class VertexInput3D {
 			bindArray(_previous);
 			return;
 		}
+		_gl.bindBuffer(_gl.ELEMENT_ARRAY_BUFFER, _previousElements);
 		for (i in 0..._captured) _attributes[i].restore(_gl, i);
 	}
 
