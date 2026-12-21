@@ -12,6 +12,7 @@ class ScreenProgram3D {
 	public var sky:GLUniformLocation;
 	public var horizon:GLUniformLocation;
 	public var settings:GLUniformLocation;
+	public var tint:GLUniformLocation;
 	private var _gl:WebGLRenderContext;
 
 	public function new(gl:WebGLRenderContext, vertex:String, fragment:String) {
@@ -29,6 +30,7 @@ class ScreenProgram3D {
 			inverse = gl.getUniformLocation(program, "uInverse");
 			sky = gl.getUniformLocation(program, "uSky");
 			horizon = gl.getUniformLocation(program, "uHorizon");
+			tint = gl.getUniformLocation(program, "uSkyTint");
 			settings = gl.getUniformLocation(program, "uSettings");
 		} catch (error:Dynamic) {
 			gl.deleteProgram(program);

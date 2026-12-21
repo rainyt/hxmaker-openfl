@@ -39,18 +39,25 @@ class ScreenEffects3D {
 		uniform mat4 uInverse;
 		uniform vec3 uSky;
 		uniform vec3 uHorizon;
+		uniform vec3 uSkyTint;
+		#ifdef CUBEMAP
+		uniform samplerCube uCube;
+		#endif
 		void main() {
 			vec2 xy = vUV*2.0-1.0;
 			vec4 a = uInverse * vec4(xy,-1.0,1.0);
 			vec4 b = uInverse * vec4(xy,0.0,1.0);
 			vec3 ray = normalize(b.xyz/b.w - a.xyz/a.w);
-			#ifdef PANORAMA
+			ray.xz = mat2(uSettings.x,uSettings.y,-uSettings.y,uSettings.x) * ray.xz;
+			#ifdef CUBEMAP
+			vec3 color = textureCube(uCube,ray).rgb;
+			#elif defined(PANORAMA)
 			vec2 uv = vec2(0.5+atan(ray.x,-ray.z)*0.15915494, 0.5-asin(clamp(ray.y,-1.0,1.0))*0.31830989);
 			vec3 color = texture2D(uImage,uv).rgb;
 			#else
 			vec3 color = mix(uHorizon,uSky,smoothstep(-0.06,0.45,ray.y));
 			#endif
-			gl_FragColor = vec4(color,1.0);
+			gl_FragColor = vec4(color * uSkyTint * uSettings.z,1.0);
 		}";
 	private static inline var EXTRACT:String = "
 		void main() {
@@ -73,7 +80,7 @@ class ScreenEffects3D {
 	private var _bridge:OpenFLRenderBridge3D;
 	private var _textures:TextureCache3D;
 	private var _quad:GLBuffer;
-	private var _programs:Array<ScreenProgram3D> = [null,null,null,null];
+	private var _programs:Array<ScreenProgram3D> = [null,null,null,null,null];
 	private var _copy:EffectTarget3D;
 	private var _a:EffectTarget3D;
 	private var _b:EffectTarget3D;
@@ -91,7 +98,7 @@ class ScreenEffects3D {
 		var gl:WebGLRenderContext = _gl;
 		var pass:ScreenProgram3D = _programs[index];
 		if (pass == null) {
-			pass = new ScreenProgram3D(gl, VERTEX, (index == 1 ? "#define PANORAMA\n" : "") + HEADER + fragment);
+			pass = new ScreenProgram3D(gl, VERTEX, (index == 4 ? "#define CUBEMAP\n" : index == 1 ? "#define PANORAMA\n" : "") + HEADER + fragment);
 			_programs[index] = pass;
 		}
 		if (_quad == null) {
@@ -109,9 +116,13 @@ class ScreenEffects3D {
 	}
 
 	public function sky(env:Environment3D, light:FrameLighting3D, frame:Int):Void {
-		var pass:ScreenProgram3D = use(env.skyTexture == null ? 0 : 1, SKY);
+		var pass:ScreenProgram3D = use(env.skyCube != null ? 4 : env.skyTexture == null ? 0 : 1, SKY);
+		var angle:Float = env.skyRotationY * Math.PI / 180;
+		_gl.uniform4f(pass.settings, Math.cos(angle), Math.sin(angle), Math.max(0, env.skyExposure), 0);
+		pass.color(pass.tint, env.skyTint);
 		_gl.uniformMatrix4fv(pass.inverse, false, light.inverseVP);
-		if (env.skyTexture != null) _textures.bind(env.skyTexture, frame);
+		if (env.skyCube != null) _textures.bindCube(env.skyCube, frame);
+		else if (env.skyTexture != null) _textures.bind(env.skyTexture, frame);
 		else {
 			pass.color(pass.sky, env.skyColor);
 			pass.color(pass.horizon, env.horizonColor);

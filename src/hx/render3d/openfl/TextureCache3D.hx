@@ -2,6 +2,7 @@ package hx.render3d.openfl;
 
 import haxe.ds.ObjectMap;
 import hx.material3d.Texture3D;
+import hx.material3d.CubeTexture3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLTexture;
 import lime.utils.UInt8Array;
@@ -9,7 +10,7 @@ import lime.utils.UInt8Array;
 /** 三维独占纹理对象，首次使用时才保存槽位，避免影响无贴图场景。 */
 class TextureCache3D {
 	private var _gl:WebGLRenderContext;
-	private var _entries:ObjectMap<Texture3D, TextureEntry3D> = new ObjectMap();
+	private var _entries:ObjectMap<{}, TextureEntry3D> = new ObjectMap();
 	private var _resident:Array<TextureEntry3D> = [];
 	private var _previous:Array<GLTexture> = [];
 	private var _active:Int;
@@ -18,6 +19,9 @@ class TextureCache3D {
 	private var _mask:Int = 0;
 	private var _bound:Array<Texture3D> = [];
 	private var _maxSize:Int;
+	private var _maxCube:Int = 0;
+	private var _cubeCaptured:Bool = false;
+	private var _previousCube:GLTexture;
 	#if hxmaker_3d_profile
 	public var residentBytes(default, null):Float = 0;
 	public var uploadBytes:Float = 0;
@@ -101,15 +105,52 @@ class TextureCache3D {
 		_bound[slot] = texture;
 	}
 
-	private function upload(texture:Texture3D):Void {
+	/** 天空只使用槽 0。2D 和立方体绑定互相独立，回调结束时分别恢复。 */
+	public function bindCube(cube:CubeTexture3D, frame:Int):Void {
+		if (_maxCube == 0) _maxCube = _gl.getParameter(_gl.MAX_CUBE_MAP_TEXTURE_SIZE);
+		if (cube.size > _maxCube) throw "天空盒超过设备立方体纹理尺寸上限";
+		activate(0);
+		if (!_cubeCaptured) {
+			#if hxmaker_3d_profile
+			stateQueries++;
+			#end
+			_previousCube = _gl.getParameter(_gl.TEXTURE_BINDING_CUBE_MAP);
+			_cubeCaptured = true;
+		}
+		var entry:TextureEntry3D = _entries.get(cube);
+		if (entry != null) {
+			_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, entry.handle);
+			entry.lastFrame = frame;
+			return;
+		}
+		var handle:GLTexture = _gl.createTexture();
+		if (handle == null) throw "创建天空盒纹理失败";
+		try {
+			_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, handle);
+			upload(cube.getFace(0), cube);
+		} catch (error:Dynamic) {
+			_gl.deleteTexture(handle);
+			throw error;
+		}
+		entry = {source:cube, handle:handle, lastFrame:frame, keepFrame:-1, createdFrame:frame, byteSize:cube.byteSize};
+		_entries.set(cube, entry);
+		_resident.push(entry);
+		#if hxmaker_3d_profile
+		residentBytes += cube.byteSize;
+		uploadBytes += cube.size * 24.0 * cube.size;
+		#end
+	}
+
+	private function upload(texture:Texture3D, cube:CubeTexture3D = null):Void {
 		var w:Int = texture.width, h:Int = texture.height;
 		var pot:Bool = (w & (w - 1)) == 0 && (h & (h - 1)) == 0;
-		var min:Int = texture.minFilter;
+		var target:Int = cube == null ? _gl.TEXTURE_2D : _gl.TEXTURE_CUBE_MAP;
+		var min:Int = cube == null ? texture.minFilter : cube.mipmaps ? _gl.LINEAR_MIPMAP_LINEAR : _gl.LINEAR;
 		if (!pot && min >= 9984) min = min == 9984 || min == 9986 ? _gl.NEAREST : _gl.LINEAR;
-		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_MIN_FILTER, min);
-		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_MAG_FILTER, texture.linear ? _gl.LINEAR : _gl.NEAREST);
-		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_S, pot ? texture.wrapU : _gl.CLAMP_TO_EDGE);
-		_gl.texParameteri(_gl.TEXTURE_2D, _gl.TEXTURE_WRAP_T, pot ? texture.wrapV : _gl.CLAMP_TO_EDGE);
+		_gl.texParameteri(target, _gl.TEXTURE_MIN_FILTER, min);
+		_gl.texParameteri(target, _gl.TEXTURE_MAG_FILTER, cube != null || texture.linear ? _gl.LINEAR : _gl.NEAREST);
+		_gl.texParameteri(target, _gl.TEXTURE_WRAP_S, cube == null && pot ? texture.wrapU : _gl.CLAMP_TO_EDGE);
+		_gl.texParameteri(target, _gl.TEXTURE_WRAP_T, cube == null && pot ? texture.wrapV : _gl.CLAMP_TO_EDGE);
 		#if hxmaker_3d_profile
 		stateQueries += #if lime_webgl 3 #else 1 #end;
 		#end
@@ -129,8 +170,12 @@ class TextureCache3D {
 			#end
 		}
 		try {
-			_gl.texImage2D(_gl.TEXTURE_2D, 0, _gl.RGBA, w, h, 0, _gl.RGBA, _gl.UNSIGNED_BYTE, UInt8Array.fromBytes(texture.pixels));
-			if (min >= 9984) _gl.generateMipmap(_gl.TEXTURE_2D);
+			for (i in 0...(cube == null ? 1 : 6)) {
+				var face:Texture3D = cube == null ? texture : cube.getFace(i);
+				var faceTarget:Int = cube == null ? target : _gl.TEXTURE_CUBE_MAP_POSITIVE_X + i;
+				_gl.texImage2D(faceTarget, 0, _gl.RGBA, w, h, 0, _gl.RGBA, _gl.UNSIGNED_BYTE, UInt8Array.fromBytes(face.pixels));
+			}
+			if (min >= 9984) _gl.generateMipmap(target);
 		} catch (error:Dynamic) {
 			restoreUpload();
 			throw error;
@@ -143,6 +188,11 @@ class TextureCache3D {
 		while (_captured > 0) {
 			var slot:Int = _slots[--_captured];
 			_gl.activeTexture(_gl.TEXTURE0 + slot);
+			if (slot == 0 && _cubeCaptured) {
+				_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, _previousCube);
+				_previousCube = null;
+				_cubeCaptured = false;
+			}
 			_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
 			_bound[slot] = null;
 			_previous[slot] = null;
@@ -178,6 +228,6 @@ class TextureCache3D {
 
 private typedef TextureEntry3D = {
 	> GpuResidency3D.Resident3D,
-	var source:Texture3D;
+	var source:{};
 	var handle:GLTexture;
 }
