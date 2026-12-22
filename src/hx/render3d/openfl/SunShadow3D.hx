@@ -10,6 +10,7 @@ class SunShadow3D {
 	private var _matrix:Array<Float> = [];
 	private var _casters:Array<Mesh3D> = [];
 	private var _versions:Array<Int> = [];
+	private var _lod:Array<Int> = [];
 	private var _poses:Array<Int> = [];
 	private var _masks:Array<Texture3D> = [];
 	private var _cutoffs:Array<Float> = [];
@@ -43,11 +44,12 @@ class SunShadow3D {
 			var pose:Int = mesh.instances != null ? mesh.instances.transformVersion : mesh.skinBinding == null ? 0 : mesh.skinBinding.skin.version;
 			var cutoff:Float = mesh.material.alphaCutoff;
 			var mask:Texture3D = cutoff >= 0 ? mesh.material.texture : null;
-			if (_casters[i] != mesh || _versions[i] != mesh.worldVersion || _poses[i] != pose || _masks[i] != mask
+			if (_casters[i] != mesh || _versions[i] != mesh.worldVersion || _poses[i] != pose || _lod[i] != mesh.lodVersion || _masks[i] != mask
 				|| _cutoffs[i] != cutoff || _factors[i] != mesh.material.maskFactor) dirty = true;
 			_casters[i] = mesh;
 			_versions[i] = mesh.worldVersion;
 			_poses[i] = pose;
+			_lod[i] = mesh.lodVersion;
 			_masks[i] = mask;
 			_cutoffs[i] = cutoff;
 			_factors[i] = mesh.material.maskFactor;

@@ -162,11 +162,16 @@ class DirectRenderer3D {
 		#if hxmaker_3d_profile
 		var queueStart:Float = RenderProfile3D.now();
 		#end
-		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP);
+		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP, clockwise ? width : height, clockwise);
+		scene.stats.recordLod(_queue.lodMeshes, _queue.lodSavedTriangles);
 		#if hxmaker_3d_profile
 		_profile.queueMs = RenderProfile3D.now() - queueStart;
 		_profile.worldUpdates = _queue.worldUpdates;
 		_profile.visitedNodes = _queue.visitedNodes;
+		_profile.spatialTests = _queue.spatialTests;
+		_profile.spatialSkipped = _queue.spatialSkipped;
+		_profile.spatialBuilds = _queue.spatialBuilds;
+		_profile.spatialRefits = _queue.spatialRefits;
 		#end
 		if (_shadow != null && _queue.casters.length == 0 && _shadow.map != null) _shadow.dispose();
 		if (!lit || !_environment.skyEnabled) _skyError = null;
@@ -248,7 +253,7 @@ class DirectRenderer3D {
 				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
 				if (mat.emissiveTexture != null) _textures.retain(mat.emissiveTexture, _frame);
 			}
-			var key:{} = mesh.geometry;
+			var key:{} = mesh.drawGeometry;
 			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
 			var buffer:GeometryBuffer3D = _buffers.get(key);
 			if (buffer != null) buffer.keepFrame = _frame;
@@ -418,7 +423,7 @@ class DirectRenderer3D {
 	}
 
 	private function drawMesh(mesh:Mesh3D, batch:SkinBatch3D = null, first:Int = 0, length:Int = 0):Void {
-		var geometry:Geometry3D = mesh.geometry;
+		var geometry:Geometry3D = mesh.drawGeometry;
 		var binding:SkinBinding3D = mesh.skinBinding;
 		var gpu:Bool = binding != null && canSkin(binding);
 		var depth:Bool = _pass == DEPTH;
@@ -513,9 +518,9 @@ class DirectRenderer3D {
 				var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 				var vertices:Array<Float> = member.skinBinding.vertices();
 				var normals:Array<Float> = _withNormals ? member.skinBinding.normals() : null;
-				var n:Int = buffer.expanded ? member.geometry.elementCount : member.geometry.vertexCount;
+				var n:Int = buffer.expanded ? member.drawGeometry.elementCount : member.drawGeometry.vertexCount;
 				for (i in 0...n) {
-					var id:Int = buffer.expanded ? member.geometry.indexAt(i) : i;
+					var id:Int = buffer.expanded ? member.drawGeometry.indexAt(i) : i;
 					var src:Int = id * 4;
 					for (j in 0...3) buffer.dynamicData[dst + j] = vertices[src + j];
 					dst += buffer.stride;
@@ -596,7 +601,7 @@ class DirectRenderer3D {
 
 	/** 首次上传时按布局直接写入最终交错缓冲，不创建合并后的场景对象或网格副本。 */
 	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool):GeometryBuffer3D {
-		var geometry:Geometry3D = mesh.geometry;
+		var geometry:Geometry3D = mesh.drawGeometry;
 		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0);
 		var count:Int = batch == null ? geometry.elementCount : batch.layout.elementCount;
 		var unique:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
@@ -614,7 +619,7 @@ class DirectRenderer3D {
 		var partCount:Int = batch == null ? 1 : batch.parts.length;
 		for (part in 0...partCount) {
 			var member:Mesh3D = batch == null ? mesh : batch.parts[part];
-			var source:Geometry3D = member.geometry;
+			var source:Geometry3D = member.drawGeometry;
 			var uv:Array<Float> = source.uvs;
 			var weights:Array<Float> = cpu ? null : source.influences;
 			var vertices:Array<Float> = cpu ? member.skinBinding.vertices() : source.getVertexData();
