@@ -69,7 +69,7 @@ class MainRender3DDisplay extends Sprite {
 		// 跳过截图、位图缓存等临时渲染器，避免破坏它们的深度内容。
 		if (_lost || _failed || scene.isDisposed || event.renderer != _owner.__renderer) return;
 		var renderer:OpenGLRenderer = cast event.renderer;
-		if (renderer.gl == null || renderer.gl.isContextLost()) return;
+		if (renderer == null || renderer.gl == null || GlCompat3D.isContextLost(renderer.gl)) return;
 		#if hxmaker_3d_profile
 		var previous:Int = scene.stats.frames;
 		#end

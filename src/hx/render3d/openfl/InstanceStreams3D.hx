@@ -23,7 +23,7 @@ class InstanceStreams3D {
 	public function new(gl:WebGLRenderContext) {
 		_gl = gl;
 		#if lime_webgl
-		_webgl2 = Reflect.isFunction(Reflect.field(gl, "createVertexArray"));
+		_webgl2 = GlCompat3D.hasFunction(gl, "createVertexArray");
 		#end
 	}
 

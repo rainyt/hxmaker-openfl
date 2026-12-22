@@ -28,7 +28,8 @@ class FrameLighting3D {
 		out[i + 2] = b * b * power;
 	}
 
-	public function update(env:Environment3D, camera:Camera3D, vp:Matrix3D):Void {
+	/** localCount 为已计入画质上限的局部光数量，shadowEnabled 为画质与请求合并后的结果。 */
+	public function update(env:Environment3D, camera:Camera3D, vp:Matrix3D, localCount:Int, shadowEnabled:Bool):Void {
 		camera.copyWorldTo(_scratch);
 		var m:Array<Float> = _scratch.rawData;
 		var ortho:Bool = camera.orthographicHeight > 0;
@@ -48,7 +49,7 @@ class FrameLighting3D {
 		params[15] = env.fogStart;
 		params[19] = env.fogEnd > env.fogStart ? 1 / (env.fogEnd - env.fogStart) : 0;
 		color(params, 20, env.fogColor, 1);
-		var count:Int = Std.int(Math.min(env.lights.length, Environment3D.MAX_LOCAL_LIGHTS));
+		var count:Int = localCount < 0 ? 0 : localCount > Environment3D.MAX_LOCAL_LIGHTS ? Environment3D.MAX_LOCAL_LIGHTS : localCount;
 		params[23] = count;
 		for (index in 0...count) {
 			var light:PointLight3D = env.lights[index];
@@ -72,7 +73,7 @@ class FrameLighting3D {
 		params[25] = Math.max(0, Math.min(1, sun.shadowStrength));
 		params[26] = sun.softShadows ? 1 : 0;
 		for (i in 0...3) params[28 + i] = m[12 + i];
-		if (sun.shadows) updateShadow(sun);
+		if (shadowEnabled) updateShadow(sun);
 		if (env.skyEnabled) {
 			_scratch.copyRawDataFrom(vp.rawData);
 			if (!_scratch.invert()) throw "天空投影不可逆";

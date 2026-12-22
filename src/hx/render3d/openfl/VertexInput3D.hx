@@ -22,30 +22,72 @@ class VertexInput3D {
 	private var _previousElements:GLBuffer;
 	private var _captured:Int = 0;
 	private var _enabledCount:Int = 0;
+	/** 顶点属性数量上限，构造时探测一次并供设备能力快照复用。 */
+	public var maxAttribs(default, null):Int = 0;
+	/** 属性上限查询是否成功取得有效正值。 */
+	public var maxAttribsValid(default, null):Bool = true;
+	/** 可选扩展查询是否缺少方法或抛出异常。 */
+	public var extensionFailed(default, null):Bool = false;
 
+	/** 只读取已探测结果，不查询设备。 */
+	public inline function hasVao():Bool return _vao != null;
 	#if hxmaker_3d_profile
 	public var queries:Int = 0;
-	public inline function hasVao():Bool return _vao != null;
 	#end
 	public function new(gl:WebGLRenderContext) {
 		_gl = gl;
 		_api = cast gl;
 		#if lime_webgl
-		if (Reflect.isFunction(Reflect.field(gl, "createVertexArray"))) {
-			_vao = _api.createVertexArray();
-			instancing = Reflect.isFunction(Reflect.field(gl, "drawElementsInstanced")) && Reflect.isFunction(Reflect.field(gl, "vertexAttribDivisor"));
-		} else {
-			_angle = gl.getExtension("ANGLE_instanced_arrays");
-			instancing = _angle != null;
-			_ext = gl.getExtension("OES_vertex_array_object");
-			if (_ext != null) _vao = _ext.createVertexArrayOES();
+		instancing = GlCompat3D.hasFunction(gl, "drawArraysInstanced")
+			&& GlCompat3D.hasFunction(gl, "drawElementsInstanced")
+			&& GlCompat3D.hasFunction(gl, "vertexAttribDivisor");
+		if (!instancing) {
+			_angle = GlCompat3D.extension(gl, "ANGLE_instanced_arrays");
+			if (GlCompat3D.extensionFault) extensionFailed = true;
+			instancing = _angle != null && GlCompat3D.hasFunction(_angle, "drawArraysInstancedANGLE")
+				&& GlCompat3D.hasFunction(_angle, "drawElementsInstancedANGLE")
+				&& GlCompat3D.hasFunction(_angle, "vertexAttribDivisorANGLE");
+			if (!instancing) _angle = null;
+		}
+		if (GlCompat3D.hasFunction(gl, "createVertexArray") && GlCompat3D.hasFunction(gl, "bindVertexArray")
+			&& GlCompat3D.hasFunction(gl, "deleteVertexArray")) {
+			try {
+				_vao = _api.createVertexArray();
+			} catch (_:Dynamic) {
+				_vao = null;
+			}
+		}
+		if (_vao == null) {
+			_ext = GlCompat3D.extension(gl, "OES_vertex_array_object");
+			if (GlCompat3D.extensionFault) extensionFailed = true;
+			if (_ext != null && GlCompat3D.hasFunction(_ext, "createVertexArrayOES")
+				&& GlCompat3D.hasFunction(_ext, "bindVertexArrayOES") && GlCompat3D.hasFunction(_ext, "deleteVertexArrayOES")) {
+				try {
+					_vao = _ext.createVertexArrayOES();
+				} catch (_:Dynamic) {
+					_vao = null;
+				}
+			}
+			if (_vao == null) _ext = null;
 		}
 		#elseif (lime_opengl || lime_opengles)
-		var version:String = Std.string(gl.getParameter(gl.VERSION));
-		if (~/^(OpenGL ES )?[3-9]\./.match(version)) _vao = _api.createVertexArray();
+		var version:String = "";
+		try {
+			version = Std.string(gl.getParameter(gl.VERSION));
+		} catch (_:Dynamic) {}
+		if (~/^(OpenGL ES )?[3-9]\./.match(version)) {
+			try {
+				_vao = _api.createVertexArray();
+			} catch (_:Dynamic) {
+				_vao = null;
+			}
+		}
 		instancing = ~/^(OpenGL ES 3[.]|3[.][3-9]|[4-9][.])/.match(version);
 		#end
-		if (instancing && gl.getParameter(gl.MAX_VERTEX_ATTRIBS) < 7) instancing = false;
+		var attribParam:Int = GlCompat3D.intParameter(gl, gl.MAX_VERTEX_ATTRIBS, 0);
+		maxAttribsValid = attribParam > 0;
+		maxAttribs = maxAttribsValid ? attribParam : 8;
+		if (instancing && maxAttribs < 7) instancing = false;
 	}
 
 	private inline function divisor(slot:Int, value:Int):Void {

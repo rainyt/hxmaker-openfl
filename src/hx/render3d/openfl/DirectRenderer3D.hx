@@ -14,6 +14,10 @@ import hx.material3d.Material3D;
 import hx.render3d.RenderQueue3D;
 import hx.render3d.BatchMode3D;
 import hx.render3d.SkinBatch3D;
+import hx.render3d.DeviceCapabilities3D;
+import hx.render3d.GpuTimerState3D;
+import hx.render3d.QualityTier3D;
+import hx.render3d.SceneQuality3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import hx.animation3d.SkinBinding3D;
@@ -33,6 +37,14 @@ class DirectRenderer3D {
 	#end
 	private var _gl:WebGLRenderContext;
 	private var _bridge:OpenFLRenderBridge3D;
+	private var _caps:DeviceCapabilities3D;
+	private var _probeFailed:Bool = false;
+	private var _effectiveTier:QualityTier3D = HIGH;
+	private var _qualityAllowShadows:Bool = true;
+	private var _qualityAllowBloom:Bool = true;
+	private var _qualityMaxShadow:Int = 0;
+	private var _effectiveLocalLights:Int = 0;
+	private var _shadowResolution:Int = 0;
 	private var _textures:TextureCache3D;
 	private var _programs:Map<Int, MeshProgram3D> = [];
 	private var _lighting:FrameLighting3D;
@@ -92,31 +104,77 @@ class DirectRenderer3D {
 	public function new(renderer:OpenGLRenderer) {
 		_gl = renderer.gl;
 		_bridge = new OpenFLRenderBridge3D(renderer);
-		_hardware = _bridge.canInstance();
-		_textures = new TextureCache3D(_gl);
+		var warning:String = null;
+		if (!GlCompat3D.hasFunction(_gl, "getExtension")) warning = "WebGL 适配层缺少 getExtension，扩展能力按关闭处理";
+		_probeFailed = false;
+		var slots:Int = positiveParameter(_gl.MAX_TEXTURE_IMAGE_UNITS, 8);
+		var vectors:Int = positiveParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS, 128);
+		var maxTexture:Int = positiveParameter(_gl.MAX_TEXTURE_SIZE, 1024);
+		var maxCube:Int = positiveParameter(_gl.MAX_CUBE_MAP_TEXTURE_SIZE, 1024);
+		var maxRenderbuffer:Int = positiveParameter(_gl.MAX_RENDERBUFFER_SIZE, 1024);
+		var maxAttribs:Int = _bridge.attribLimit();
+		var maxShadow:Int = Std.int(Math.min(4096, Math.min(maxTexture, maxRenderbuffer)));
 		#if lime_webgl
-		_uintIndices = Reflect.isFunction(Reflect.field(_gl, "createVertexArray")) || _gl.getExtension("OES_element_index_uint") != null;
+		var uintIndices:Bool = GlCompat3D.hasFunction(_gl, "createVertexArray");
+		if (!uintIndices) {
+			uintIndices = GlCompat3D.extension(_gl, "OES_element_index_uint") != null;
+			if (GlCompat3D.extensionFault) _probeFailed = true;
+		}
 		#else
-		var version:String = Std.string(_gl.getParameter(_gl.VERSION));
-		_uintIndices = version.indexOf("OpenGL ES 2") < 0 || _gl.getExtension("GL_OES_element_index_uint") != null;
+		var version:String = "";
+		try {
+			version = Std.string(_gl.getParameter(_gl.VERSION));
+		} catch (_:Dynamic) {}
+		var uintIndices:Bool = version.indexOf("OpenGL ES 2") < 0 || GlCompat3D.extension(_gl, "GL_OES_element_index_uint") != null;
 		#end
-		_vectors = _gl.getParameter(_gl.MAX_VERTEX_UNIFORM_VECTORS);
-		_slots = _gl.getParameter(_gl.MAX_TEXTURE_IMAGE_UNITS);
-		_multiAvailable = _slots >= SkinBatch3D.MAX_SLOTS;
+		var vao:Bool = _bridge.hasVao();
+		var instancing:Bool = _bridge.canInstance();
+		var multi:Bool = slots >= SkinBatch3D.MAX_SLOTS;
+		#if hxmaker_3d_profile
+		_gpuTimer = new GpuTimer3D(_gl);
+		var timerCompiled:Bool = true;
+		var timerSupported:Bool = _gpuTimer.supported;
+		#else
+		var timerCompiled:Bool = false;
+		var timerSupported:Bool = false;
+		#end
+		if (_probeFailed || !_bridge.attribProbed() || _bridge.extensionFailed()) {
+			var note:String = "部分 GL 能力查询异常，已按保守值回退";
+			warning = warning == null ? note : warning + "；" + note;
+		}
+		_caps = new DeviceCapabilities3D(slots, vectors, maxTexture, maxCube, maxRenderbuffer, maxShadow, maxAttribs, vao, instancing,
+			uintIndices, multi, timerCompiled, timerSupported, warning);
+		_hardware = instancing;
+		_textures = new TextureCache3D(_gl, maxTexture, maxCube);
+		_vectors = vectors;
+		_slots = slots;
+		_uintIndices = uintIndices;
+		_multiAvailable = multi;
+	}
+
+	/** 设备能力只在建立时探测一次，异常或非正值按保守值回退并记录探测失败。 */
+	private function positiveParameter(parameter:Int, fallback:Int):Int {
+		var value:Int = GlCompat3D.intParameter(_gl, parameter, 0);
+		if (value <= 0) {
+			_probeFailed = true;
+			return fallback;
+		}
+		return value;
 	}
 
 	public function render(scene:Scene3D, camera:Camera3D, clockwise:Bool):Void {
 		var width:Int = _bridge.width;
 		var height:Int = _bridge.height;
 		if (width <= 0 || height <= 0 || !_bridge.isMainTarget()) return;
+		if (scene.stats.device != _caps) scene.stats.recordDevice(_caps);
 		#if hxmaker_3d_profile
 		if (_profile != scene.stats.profile) {
-			if (_gpuTimer != null) _gpuTimer.dispose();
+			if (_gpuTimer == null) _gpuTimer = new GpuTimer3D(_gl);
+			else _gpuTimer.reset();
 			_profile = scene.stats.profile;
-			_gpuTimer = new GpuTimer3D(_gl);
 		}
 		_profile.begin(scene.stats.frames + 1, width, height);
-		_profile.vao = _bridge.hasVao();
+		_profile.vao = _caps.vao;
 		if (_instances != null) _instances.uploaded = 0;
 		_textures.stateQueries = 0;
 		_textures.uploadBytes = 0;
@@ -126,6 +184,32 @@ class DirectRenderer3D {
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
 		_environment = scene.environment;
 		_warning = null;
+		// 每帧只在标量字段中解析一次画质上限，不修改环境、灯光或材质，也不创建临时对象。
+		var quality:SceneQuality3D = scene.quality;
+		var requested:String = quality == null ? "default" : quality.tier;
+		var effectiveTier:QualityTier3D = quality == null ? HIGH : quality.tier == AUTO ? _caps.recommended : quality.tier;
+		var allowShadows:Bool = quality == null ? true : quality.allowShadows;
+		var allowBloom:Bool = quality == null ? true : quality.allowBloom;
+		var maxShadow:Int = quality == null ? 0 : quality.maxShadowSize;
+		var maxLocal:Int = quality == null ? -1 : quality.maxLocalLights;
+		if (quality != null && quality.tier == AUTO) {
+			// 自动档先按设备推荐档限制，再叠加调用方在配置对象上的自定义上限。
+			switch (_caps.recommended) {
+				case LOW:
+					allowShadows = false;
+					allowBloom = false;
+					maxLocal = 0;
+				case MEDIUM:
+					allowBloom = false;
+					if (maxLocal < 0 || maxLocal > 1) maxLocal = 1;
+					if (maxShadow <= 0 || maxShadow > 512) maxShadow = 512;
+				default:
+			}
+		}
+		_effectiveTier = effectiveTier;
+		_qualityAllowShadows = allowShadows;
+		_qualityAllowBloom = allowBloom;
+		_qualityMaxShadow = maxShadow;
 		_shadowCalls = _skyCalls = _bloomCalls = _particleCalls = 0;
 		if (scene.particles == null) {
 			_particleError = null;
@@ -148,17 +232,38 @@ class DirectRenderer3D {
 			_withNormals = lit;
 		}
 		_jointLimit = _gpuDisabled ? 0 : Std.int(Math.min(64, Math.max(0, (_vectors - (lit ? 28 : 8)) / 4)));
+		var localLights:Int = 0;
+		var shadowEffect:Bool = false;
 		if (lit) {
+			localLights = _environment.lights.length;
+			if (localLights > Environment3D.MAX_LOCAL_LIGHTS) localLights = Environment3D.MAX_LOCAL_LIGHTS;
+			if (maxLocal >= 0 && localLights > maxLocal) localLights = maxLocal;
+			shadowEffect = _qualityAllowShadows && _environment.sun.shadows && _environment.sun.intensity > 0 && _environment.sun.shadowStrength > 0;
 			if (_lighting == null) _lighting = new FrameLighting3D();
-			_lighting.update(_environment, camera, _viewProjection);
+			_lighting.update(_environment, camera, _viewProjection, localLights, shadowEffect);
 		}
-		if (!lit || !_environment.sun.shadows || _environment.sun.intensity <= 0 || _environment.sun.shadowStrength <= 0) {
-			if (_shadow != null) _shadow.dispose();
-			_shadow = null;
+		_effectiveLocalLights = localLights;
+		if (!shadowEffect) {
+			if (_shadow != null) {
+				_shadow.dispose();
+				_shadow = null;
+			}
 			_shadowError = null;
-		} else if (_slots < 5) _warning = "纹理槽不足，已关闭阴影";
-		else if (_shadowError != null) _warning = _shadowError;
-		else if (_shadow == null) _shadow = new SunShadow3D(_gl);
+		} else if (_slots < 5) {
+			if (_shadow != null) {
+				_shadow.dispose();
+				_shadow = null;
+			}
+			_warning = "纹理槽不足，已关闭阴影";
+		} else if (_shadowError != null) _warning = _shadowError;
+		else if (_shadow == null) _shadow = new SunShadow3D(_gl, _caps.maxShadowSize);
+		var shadowSize:Int = 0;
+		if (shadowEffect && _shadow != null) {
+			shadowSize = _environment.sun.shadowResolution < 1 ? 1 : _environment.sun.shadowResolution;
+			if (_qualityMaxShadow > 0 && shadowSize > _qualityMaxShadow) shadowSize = _qualityMaxShadow;
+			if (shadowSize > _caps.maxShadowSize) shadowSize = _caps.maxShadowSize;
+		}
+		_shadowResolution = shadowSize;
 		#if hxmaker_3d_profile
 		var queueStart:Float = RenderProfile3D.now();
 		#end
@@ -175,12 +280,13 @@ class DirectRenderer3D {
 		#end
 		if (_shadow != null && _queue.casters.length == 0 && _shadow.map != null) _shadow.dispose();
 		if (!lit || !_environment.skyEnabled) _skyError = null;
-		if (!lit || _environment.bloomStrength <= 0) {
+		var bloomEffect:Bool = lit && _qualityAllowBloom && _environment.bloomStrength > 0;
+		if (!bloomEffect) {
 			_bloomError = null;
 			if (_screen != null && _screen.bytes > 0) _screen.releaseBloom();
 		}
-		if (lit && (_environment.skyEnabled || _environment.bloomStrength > 0) && _screen == null)
-			_screen = new ScreenEffects3D(_gl, _bridge, _textures);
+		if (lit && (_environment.skyEnabled || bloomEffect) && _screen == null)
+			_screen = new ScreenEffects3D(_gl, _bridge, _textures, _caps.maxTextureSize);
 		_instancedCalls = _hardwareCount = _fallbackCount = _bakedCount = 0;
 		_indexedCalls = _calls = _triangles = _gpuDraws = _cpuDraws = _multiBatches = 0;
 		_current = null;
@@ -223,6 +329,14 @@ class DirectRenderer3D {
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _bloomError ?? _particleError, _particleCalls);
+		var effectiveShadowSize:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
+		var effectiveLocal:Int = _withNormals && lit && !_lightDisabled ? _effectiveLocalLights : 0;
+		#if hxmaker_3d_profile
+		var timerState:GpuTimerState3D = _caps.gpuTimerStateWith(_profile.gpuEnabled, _gpuTimer != null && _gpuTimer.supported);
+		#else
+		var timerState:GpuTimerState3D = _caps.gpuTimerStateWith(false, false);
+		#end
+		scene.stats.recordQuality(requested, _effectiveTier, effectiveShadowSize > 0, effectiveShadowSize, effectiveLocal, _bloomCalls > 0, timerState);
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
@@ -238,6 +352,7 @@ class DirectRenderer3D {
 		_profile.textureBinds = _textures.binds;
 		_profile.particles = _particleCalls == 0 ? 0 : scene.particles.count;
 		_profile.shadowSize = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
+		_profile.localLights = effectiveLocal;
 		_profile.finish();
 		#end
 	}
@@ -290,7 +405,7 @@ class DirectRenderer3D {
 			_pass = _withNormals ? LIT : BASE;
 			if (_shadow != null && _queue.casters.length > 0 && _queue.opaque.length + _queue.transparent.length > 0) {
 				try {
-					if (_shadow.prepare(_queue.casters, _lighting, _environment.sun.shadowResolution, _bridge, _textures)) {
+					if (_shadow.prepare(_queue.casters, _lighting, _shadowResolution, _bridge, _textures)) {
 						_pass = DEPTH;
 						drawOpaque(mode, _queue.casters);
 					} else _cached = true;
@@ -348,7 +463,7 @@ class DirectRenderer3D {
 					_particleError = "粒子已停用：" + Std.string(error);
 				}
 			}
-			if (_withNormals && _environment.bloomStrength > 0 && _bloomError == null) {
+			if (_withNormals && _qualityAllowBloom && _environment.bloomStrength > 0 && _bloomError == null) {
 				try {
 					_screen.bloom(_environment);
 					_bloomCalls = 3;
@@ -429,7 +544,7 @@ class DirectRenderer3D {
 		var depth:Bool = _pass == DEPTH;
 		var lit:Bool = _pass == LIT || _pass == SHADOWED;
 		var maps:Bool = lit && mesh.material.hasSurfaceMaps() && geometry.uvs != null;
-		var local:Bool = lit && _environment.lights.length > 0;
+		var local:Bool = lit && _effectiveLocalLights > 0;
 		var textured:Bool = (mesh.material.texture != null || maps) && geometry.uvs != null && (!depth || mesh.material.alphaCutoff >= 0);
 		var multi:Bool = batch != null && batch.sections.length > 0;
 		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
@@ -552,7 +667,14 @@ class DirectRenderer3D {
 			if (_instances == null) _instances = new InstanceStreams3D(_gl);
 			_instances.bind(mesh.instances, attributes, _frame);
 			setMatrices(program, world, projection);
-			_bridge.drawInstances(count, buffer.indexSize, copies);
+			try {
+				_bridge.drawInstances(count, buffer.indexSize, copies);
+			} catch (error:Dynamic) {
+				trace("[hxmaker] 硬件实例绘制不可用，改为逐实例提交：" + error);
+				_hardware = false;
+				drawMesh(mesh, batch, first, length);
+				return;
+			}
 			if (!depth) {
 				_instancedCalls++;
 				_hardwareCount += copies;
@@ -699,7 +821,7 @@ class DirectRenderer3D {
 	}
 
 	public function dispose():Void {
-		if (!_gl.isContextLost()) {
+		if (!GlCompat3D.isContextLost(_gl)) {
 			#if hxmaker_3d_profile
 			if (_gpuTimer != null) _gpuTimer.dispose();
 			#end

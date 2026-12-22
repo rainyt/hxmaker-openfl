@@ -20,9 +20,10 @@ class SunShadow3D {
 	private var _limit:Int;
 	private var _clear:Dynamic;
 
-	public function new(gl:WebGLRenderContext) {
+	/** 阴影上限由设备能力快照传入，不在使用阴影时重复查询。 */
+	public function new(gl:WebGLRenderContext, limit:Int) {
 		_gl = gl;
-		_limit = Std.int(Math.min(4096, Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE))));
+		_limit = Std.int(Math.max(1, Math.min(4096, limit)));
 	}
 
 	public function prepare(items:Array<Mesh3D>, frame:FrameLighting3D, size:Int, bridge:OpenFLRenderBridge3D, textures:TextureCache3D):Bool {

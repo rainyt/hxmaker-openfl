@@ -19,7 +19,8 @@ class TextureCache3D {
 	private var _mask:Int = 0;
 	private var _bound:Array<Texture3D> = [];
 	private var _maxSize:Int;
-	private var _maxCube:Int = 0;
+	private var _maxCube:Int;
+	private var _canStore:Bool = false;
 	private var _cubeCaptured:Bool = false;
 	private var _previousCube:GLTexture;
 	#if hxmaker_3d_profile
@@ -44,9 +45,12 @@ class TextureCache3D {
 	}
 	public var count(get, never):Int;
 
-	public function new(gl:WebGLRenderContext) {
+	/** 纹理尺寸上限由设备能力快照传入，不再单独查询。 */
+	public function new(gl:WebGLRenderContext, maxSize:Int, maxCube:Int) {
 		_gl = gl;
-		_maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+		_maxSize = maxSize;
+		_maxCube = maxCube;
+		_canStore = GlCompat3D.hasFunction(gl, "pixelStorei");
 	}
 
 	private inline function get_count():Int {
@@ -107,7 +111,6 @@ class TextureCache3D {
 
 	/** 天空只使用槽 0。2D 和立方体绑定互相独立，回调结束时分别恢复。 */
 	public function bindCube(cube:CubeTexture3D, frame:Int):Void {
-		if (_maxCube == 0) _maxCube = _gl.getParameter(_gl.MAX_CUBE_MAP_TEXTURE_SIZE);
 		if (cube.size > _maxCube) throw "天空盒超过设备立方体纹理尺寸上限";
 		activate(0);
 		if (!_cubeCaptured) {
@@ -154,15 +157,20 @@ class TextureCache3D {
 		#if hxmaker_3d_profile
 		stateQueries += #if lime_webgl 3 #else 1 #end;
 		#end
+		var store:Bool = _canStore;
+		// getParameter 是直绘必需接口，已在设备建立时校验；这里直接保留布尔状态，避免按数值解析 true。
 		var alignment:Int = _gl.getParameter(_gl.UNPACK_ALIGNMENT);
 		#if lime_webgl
 		var flip:Bool = _gl.getParameter(_gl.UNPACK_FLIP_Y_WEBGL);
 		var pre:Bool = _gl.getParameter(_gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
-		_gl.pixelStorei(_gl.UNPACK_FLIP_Y_WEBGL, 0);
-		_gl.pixelStorei(_gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+		if (store) {
+			_gl.pixelStorei(_gl.UNPACK_FLIP_Y_WEBGL, 0);
+			_gl.pixelStorei(_gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+		}
 		#end
-		_gl.pixelStorei(_gl.UNPACK_ALIGNMENT, 1);
+		if (store) _gl.pixelStorei(_gl.UNPACK_ALIGNMENT, 1);
 		function restoreUpload():Void {
+			if (!store) return;
 			_gl.pixelStorei(_gl.UNPACK_ALIGNMENT, alignment);
 			#if lime_webgl
 			_gl.pixelStorei(_gl.UNPACK_FLIP_Y_WEBGL, flip ? 1 : 0);
@@ -184,7 +192,7 @@ class TextureCache3D {
 	}
 
 	public function restore():Void {
-		if (_captured == 0 || _gl.isContextLost()) return;
+		if (_captured == 0 || GlCompat3D.isContextLost(_gl)) return;
 		while (_captured > 0) {
 			var slot:Int = _slots[--_captured];
 			_gl.activeTexture(_gl.TEXTURE0 + slot);

@@ -6,6 +6,8 @@ import lime.graphics.WebGLRenderContext;
 
 /** 每六帧最多提交一个异步查询。结果未就绪时绝不等待 GPU。 */
 class GpuTimer3D {
+	/** 设备与适配层是否提供可用的计时扩展。非 WebGL 目标保持 false。 */
+	public var supported(default, null):Bool = false;
 	#if lime_webgl
 	private var _gl:Dynamic;
 	private var _ext:Dynamic;
@@ -23,20 +25,34 @@ class GpuTimer3D {
 		_gl = gl;
 		try {
 			_webgl2 = Reflect.isFunction(Reflect.field(gl, "createQuery"));
-			_ext = _gl.getExtension(_webgl2 ? "EXT_disjoint_timer_query_webgl2" : "EXT_disjoint_timer_query");
-			if (_ext == null) return;
-			var bits:Int = _webgl2 ? _gl.getQuery(_ext.TIME_ELAPSED_EXT, _ext.QUERY_COUNTER_BITS_EXT)
-				: _ext.getQueryEXT(_ext.TIME_ELAPSED_EXT, _ext.QUERY_COUNTER_BITS_EXT);
-			if (bits <= 0) _ext = null;
+			_ext = GlCompat3D.extension(_gl, _webgl2 ? "EXT_disjoint_timer_query_webgl2" : "EXT_disjoint_timer_query");
+			if (_ext != null) {
+				var bits:Int = _webgl2 ? _gl.getQuery(_ext.TIME_ELAPSED_EXT, _ext.QUERY_COUNTER_BITS_EXT)
+					: _ext.getQueryEXT(_ext.TIME_ELAPSED_EXT, _ext.QUERY_COUNTER_BITS_EXT);
+				if (!(bits > 0)) _ext = null;
+			}
 		} catch (_:Dynamic) {
 			_ext = null;
 		}
+		supported = _ext != null;
+		#end
+	}
+
+	/** 切换统计对象时清掉未返回查询，保留设备探测结果。 */
+	public function reset():Void {
+		#if lime_webgl
+		if (_ext == null) return;
+		try {
+			if (!GlCompat3D.isContextLost(_gl)) clear();
+		} catch (_:Dynamic) {}
+		#else
+		supported = false;
 		#end
 	}
 
 	public function begin(profile:RenderProfile3D):Void {
 		#if lime_webgl
-		profile.gpuSupported = _ext != null;
+		profile.gpuSupported = supported;
 		if (_ext == null) return;
 		try {
 			if (_pending > 0 || (profile.gpuEnabled && profile.frame % 6 == 0)) {
@@ -107,12 +123,16 @@ class GpuTimer3D {
 
 	public function dispose():Void {
 		#if lime_webgl
-		if (_ext == null) return;
+		if (_ext == null) {
+			supported = false;
+			return;
+		}
 		try {
-			if (!_gl.isContextLost()) clear();
+			if (!GlCompat3D.isContextLost(_gl)) clear();
 		} catch (_:Dynamic) {}
 		_ext = null;
 		#end
+		supported = false;
 	}
 }
 #end

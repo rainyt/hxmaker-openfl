@@ -57,7 +57,11 @@ class OpenFLRenderBridge3D {
 		if (Reflect.isFunction(Reflect.field(_gl, "blitFramebuffer"))) _drawTarget = 0x8CA9;
 		#end
 		if (!isMainTarget()) throw "三维主场景仅支持主帧缓冲";
-		depthBits = _gl.getParameter(_gl.DEPTH_BITS);
+		#if lime_webgl
+		if (!GlCompat3D.hasFunction(_gl, "getParameter"))
+			throw "WebGL 适配层缺少 getParameter，无法确认主帧缓冲深度";
+		#end
+		depthBits = GlCompat3D.intParameter(_gl, _gl.DEPTH_BITS, 0);
 		if (depthBits <= 0 || !_context.__state.backBufferEnableDepthAndStencil)
 			throw "主帧缓冲没有可用深度，请检查窗口的 depth-buffer 配置";
 		_input = new VertexInput3D(_gl);
@@ -183,7 +187,7 @@ class OpenFLRenderBridge3D {
 	}
 
 	public function restore():Void {
-		if (_gl.isContextLost()) return;
+		if (GlCompat3D.isContextLost(_gl)) return;
 		mainTarget();
 		_targetCaptured = false;
 		_previousTarget = null;
@@ -206,10 +210,14 @@ class OpenFLRenderBridge3D {
 		// OpenFL 在回调返回后统一调用 setViewport。
 	}
 
+	/** 只读取构造时已探测的结果，不查询设备。 */
+	public inline function hasVao():Bool return _input.hasVao();
+	public inline function attribLimit():Int return _input.maxAttribs;
+	public inline function attribProbed():Bool return _input.maxAttribsValid;
+	public inline function extensionFailed():Bool return _input.extensionFailed;
 	#if hxmaker_3d_profile
 	public var stateQueries:Int = 0;
 	public inline function queries():Int return stateQueries + _input.queries;
-	public inline function hasVao():Bool return _input.hasVao();
 	#end
 	public function dispose():Void {
 		_input.dispose();

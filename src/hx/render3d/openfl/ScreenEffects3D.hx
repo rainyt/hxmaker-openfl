@@ -87,11 +87,12 @@ class ScreenEffects3D {
 	private var _limit:Int;
 	public var bytes(default, null):Int = 0;
 
-	public function new(gl:WebGLRenderContext, bridge:OpenFLRenderBridge3D, textures:TextureCache3D) {
+	/** 纹理尺寸上限由设备能力快照传入。 */
+	public function new(gl:WebGLRenderContext, bridge:OpenFLRenderBridge3D, textures:TextureCache3D, maxTextureSize:Int) {
 		_gl = gl;
 		_bridge = bridge;
 		_textures = textures;
-		_limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+		_limit = maxTextureSize;
 	}
 
 	private function use(index:Int, fragment:String):ScreenProgram3D {
