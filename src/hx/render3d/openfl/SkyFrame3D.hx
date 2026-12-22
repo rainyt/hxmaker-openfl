@@ -11,6 +11,9 @@ import hx.render3d.QualityTier3D;
 
 /** 每帧复用的天空解析结果，统一处理模式、混合上限、日月方向、云档、P2 星空/大气和画质约束。 */
 class SkyFrame3D {
+	/** 每条射线先读取一次细节场，余下的纹理预算用于沿射线积分。 */
+	public static inline var VOLUME_LOW_STEPS:Int = 3;
+	public static inline var VOLUME_HIGH_STEPS:Int = 7;
 	public static inline var MODE_GRADIENT:Int = 0;
 	public static inline var MODE_PANORAMA:Int = 1;
 	public static inline var MODE_CUBE:Int = 2;
@@ -58,11 +61,12 @@ class SkyFrame3D {
 	public var atmosphereForward:Float = 0.65;
 	public var starsStats:String = "off";
 	public var atmosphereStats:String = "off";
-	/** P3 体积云实际档位：0 关闭、1 低档 4 步、2 高档 8 步。 */
+	/** P3 体积云实际档位，0 关闭，1 低档，2 高档。 */
 	public var volumeMode:Int = 0;
 	public var volumeBaseHeight:Float = 16;
 	public var volumeThickness:Float = 12;
 	public var volumeWorldScale:Float = 160;
+	public var volumePixelScale:Float = 0;
 	public var volumeCoverage:Float = 0.55;
 	public var volumeDensity:Float = 0.85;
 	public var volumeOffsetX:Float = 0;
@@ -196,7 +200,7 @@ class SkyFrame3D {
 					volumeOffsetY = wrapUnit(v.offsetY);
 					volumeCloudShadowStrength = safeRange(v.cloudShadowStrength, 0, 1, 0.72);
 					if (volumeCoverage > 0 && volumeDensity > 0) {
-						if (maxTextureSize < VolumeNoise3D.SIZE) {
+						if (maxTextureSize < VolumeNoise3D.MIN_SIZE) {
 							if (warning == null) warning = "设备纹理尺寸不足，已关闭体积云";
 						} else {
 							p3Candidate = true;
@@ -305,8 +309,8 @@ class SkyFrame3D {
 		var p3Active:Bool = p3Candidate && solarOk;
 		if (p3Active) {
 			volumeMode = p3Quality == LOW ? 1 : 2;
-			volumeSteps = volumeMode == 1 ? 4 : 8;
-			volumeReads = volumeSteps;
+			volumeSteps = volumeMode == 1 ? VOLUME_LOW_STEPS : VOLUME_HIGH_STEPS;
+			volumeReads = volumeSteps + 1;
 			volumeStats = volumeMode == 1 ? "low" : "high";
 			clouds = OFF;
 			if (p3ShadowRequested && sunY > 0.02) {

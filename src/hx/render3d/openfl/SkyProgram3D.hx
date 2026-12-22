@@ -251,12 +251,7 @@ class SkyProgram3D {
 		}
 		#endif
 		#ifdef VOLUME
-		#ifdef VOLUME_LOW
-		#define VOLUME_STEPS 4
-		#else
-		#define VOLUME_STEPS 8
-		#endif
-		// P3 有界近似体积云：一次射线穿过水平云层，固定步数积分，无二次步进。
+		// 层下观察时，近似用抛物面求远处云底的交点。用正根的有理式避免近水平射线除零。
 		void skyVolume(vec3 ray, vec3 rayOrigin, vec3 skyBase, out vec3 scattered, out float transmittance) {
 			scattered = vec3(0.0);
 			transmittance = 1.0;
@@ -272,14 +267,21 @@ class SkyProgram3D {
 			float oy = rayOrigin.y;
 			float dyBase = baseY - oy;
 			float dyTop = topY - oy;
+			float rise = ray.y;
+			float footprintSlope = abs(ray.y);
+			float horizon = 1.0;
 			if (ray.y > 0.0005) {
 				if (dyTop <= 0.0) return;
 				if (dyBase > 0.0) {
-					if (dyBase > 900.0 * ray.y) return;
-					t0 = dyBase / ray.y;
-				} else t0 = 0.0;
-				if (dyTop > 900.0 * ray.y) t1 = 900.0;
-				else t1 = dyTop / ray.y;
+					float curvature = min(invScale * 0.125, 0.003) * max(0.0, 1.0 - ray.y * ray.y);
+					footprintSlope = sqrt(ray.y * ray.y + 2.0 * dyBase * curvature);
+					rise = 0.5 * (ray.y + footprintSlope);
+					float band = smoothstep(0.0, thick, dyBase);
+					horizon = smoothstep(0.005 * band, max(0.001, 0.158 * band), ray.y);
+					if (dyBase > 900.0 * rise || horizon < 0.001) return;
+					t0 = dyBase / rise;
+				}
+				t1 = min(dyTop, 900.0 * rise) / rise;
 			} else if (ray.y < -0.0005) {
 				float down = -ray.y;
 				if (dyBase >= 0.0) return;
@@ -300,10 +302,28 @@ class SkyProgram3D {
 			}
 			if (t0 >= 900.0 || t1 <= t0) return;
 			if (t1 > 900.0) t1 = 900.0;
-			float distFade = 1.0 - smoothstep(600.0, 900.0, t0);
+			float outside = smoothstep(0.0, thick, t0);
+			float path = mix(min(t1 - t0, thick * 3.0), t1 - t0, outside);
+			float centerFraction = ray.y < 0.0 ? 0.55 : 0.45;
+			float centerT = t0 + path * centerFraction;
+			// 透视按距离放大像素足迹。负值表示正交的固定世界像素高度。
+			float pixel = uVolumeB.w < 0.0 ? -uVolumeB.w : centerT * uVolumeB.w;
+			float footprint = pixel * invScale / max(footprintSlope, 0.015);
+			float distFade = horizon * (1.0 - smoothstep(65.0, 560.0, t0))
+				* (1.0 - outside * smoothstep(0.022, 0.11, footprint));
 			if (distFade <= 0.001) return;
-			float stepLen = (t1 - t0) / float(VOLUME_STEPS);
-			vec2 wind = fract(uVolumeB.yz);
+			float fine = 1.0 - smoothstep(0.005, 0.029, footprint);
+			// 保留厚度方向的积分，在掠射角下把水平采样间隔平滑收窄到约一个纹素，避免出现等距切片。
+			float ratio = min(100.0, min(3.0, path * invScale) * (256.0 / float(VOLUME_STEPS)));
+			float widthWeight = inversesqrt(1.0 + ratio * ratio * max(0.0, 1.0 - ray.y * ray.y));
+			float horizontalSpan = path * mix(1.0, widthWeight, outside);
+			float stepLen = min(path, thick * 2.25) / float(VOLUME_STEPS);
+			vec2 wind = uVolumeB.yz;
+			vec2 anchor = fract((rayOrigin.xz + ray.xz * centerT) * invScale + wind);
+			vec2 spanUV = ray.xz * (horizontalSpan * invScale);
+			vec2 startUV = anchor - centerFraction * spanUV;
+			float startH = (rise * t0 - dyBase) / thick;
+			float spanH = rise * path / thick;
 			float sunY = clamp(uSolarDir.y, -1.0, 1.0);
 			float day = smoothstep(-0.18, 0.20, sunY);
 			#ifdef SUN
@@ -311,28 +331,39 @@ class SkyProgram3D {
 			#else
 			vec3 sunTint = vec3(1.0, 0.93, 0.82);
 			#endif
-			vec3 warm = mix(vec3(1.0, 0.56, 0.32), sunTint, smoothstep(0.0, 0.25, sunY));
-			vec3 ambient = mix(skyBase * 0.85 + vec3(0.02, 0.03, 0.06), vec3(0.56, 0.66, 0.82), day * 0.35);
-			vec3 cloudLight = ambient * 0.55 + warm * (0.20 + 0.42 * day);
-			float fwd = pow(max(dot(ray, uSolarDir), 0.0) + 0.00001, 6.0) * 0.16 * day;
+			vec3 warm = mix(vec3(1.0, 0.47, 0.25), sunTint, smoothstep(0.0, 0.35, sunY));
+			vec3 shadow = mix(vec3(0.04, 0.055, 0.105), vec3(0.34, 0.47, 0.65), day);
+			vec3 bright = mix(vec3(0.20, 0.25, 0.36), warm * 0.84 + vec3(0.19, 0.21, 0.28), day);
+			float mu = max(dot(ray, uSolarDir), 0.0);
+			float fwd = mu * mu * mu * mu * 0.22 * day;
+			float detailWeight = mix(0.10, 1.0, fine);
+			// 整数矩阵将细节旋转并放大五倍，风偏移绕回时仍能无缝平铺。整条射线共享这次采样。
+			float crisp = 1.0 - smoothstep(0.0015, 0.010, footprint);
+			float breakup = 0.0;
+			float relief = 0.0;
+			if (crisp > 0.0) {
+				vec4 micro = texture2D(uVolumeNoise, mat2(3.0, 4.0, -4.0, 3.0) * anchor + vec2(0.36, 0.27));
+				breakup = (mix(micro.g, micro.r, fine) - 0.50) * (0.24 * crisp);
+				startUV += (micro.rg - 0.5) * (0.008 * crisp);
+				relief = dot(micro.ba - 0.5, mat2(0.6, 0.8, -0.8, 0.6) * uSolarDir.xz) * 0.24 * crisp;
+			}
+			float threshold = 1.0 - cover - breakup;
+			float sideBase = 0.49 + breakup * 1.4 + relief;
+			vec2 sideDir = uSolarDir.xz * (fine * 0.96);
+			float absorption = density * 0.245 * stepLen;
 			for (int i = 0; i < VOLUME_STEPS; i++) {
-				float t = t0 + (float(i) + 0.5) * stepLen;
-				vec3 p = rayOrigin + ray * t;
-				float h = clamp((p.y - baseY) / thick, 0.0, 1.0);
-				float profile = smoothstep(0.0, 0.14, h) * (1.0 - smoothstep(0.62, 1.0, h));
-				if (profile <= 0.001) continue;
-				vec2 uv = fract(p.xz * invScale + wind);
-				vec4 n = texture2D(uVolumeNoise, uv);
-				float field = n.r * 0.55 + n.g * 0.25 + n.a * 0.20;
-				float shape = smoothstep(1.0 - cover, 1.0 - cover + 0.28, field);
-				if (shape <= 0.001) continue;
-				float detail = n.r * 0.42 + n.g * 0.36 + n.b * 0.22;
-				float erosion = smoothstep(0.24, 0.78, detail + (h - 0.45) * 0.16);
-				float sigma = density * 0.075 * shape * profile * erosion;
-				if (sigma <= 0.0001) continue;
-				float alpha = 1.0 - exp(-sigma * stepLen);
-				float side = clamp(0.48 + (n.b - 0.5) * 0.55 + h * 0.38 + (n.g - 0.5) * 0.22, 0.0, 1.2);
-				vec3 lit = cloudLight * (0.45 + 0.55 * side) + warm * fwd;
+				float f = (float(i) + 0.5) / float(VOLUME_STEPS);
+				float h = clamp(startH + f * spanH, 0.0, 1.0);
+				vec4 n = texture2D(uVolumeNoise, startUV + f * spanUV);
+				float field = mix(n.g, n.r, detailWeight);
+				float crown = max(h - 0.32, 0.0);
+				float edge = field - threshold - crown * crown * 0.86 - 0.085 * (1.0 - smoothstep(0.0, 0.19, h));
+				if (edge <= 0.0) continue;
+				float shape = smoothstep(0.0, 0.16, edge);
+				float profile = smoothstep(0.0, 0.13, h) * (1.0 - smoothstep(0.80, 1.0, h));
+				float alpha = 1.0 - exp(-absorption * shape * profile);
+				float side = clamp(sideBase + 0.77 * h + dot(n.ba - 0.5, sideDir) - 0.92 * edge, 0.0, 1.0);
+				vec3 lit = mix(shadow, bright, side) + warm * (fwd * (1.0 - shape * 0.8));
 				scattered += transmittance * alpha * lit;
 				transmittance *= (1.0 - alpha);
 				if (transmittance < 0.03) {
@@ -340,8 +371,9 @@ class SkyProgram3D {
 					break;
 				}
 			}
+			float haze = 0.42 * smoothstep(48.0, 215.0, t0);
+			scattered = mix(scattered, skyBase * (1.0 - transmittance), haze) * distFade;
 			transmittance = mix(1.0, transmittance, distFade);
-			scattered *= distFade;
 		}
 		#endif
 		float skyDisc(float d, float cosInner, float cosOuter) {
@@ -559,7 +591,8 @@ class SkyProgram3D {
 		else if (atmosphereMode == 2) defines += "#define ATMOS\n";
 		if (starsMode != 0 || atmosphereMode != 0 || volumeMode != 0) defines += "#define P2_SKY\n";
 		if (_rotateRay) defines += "#define ROTATE_RAY\n";
-		var volumeDefines:String = volumeMode == 1 ? "#define VOLUME\n#define VOLUME_LOW\n" : volumeMode == 2 ? "#define VOLUME\n#define VOLUME_HIGH\n" : "";
+		var volumeDefines:String = volumeMode == 0 ? "" : "#define VOLUME\n#define VOLUME_STEPS "
+			+ (volumeMode == 1 ? SkyFrame3D.VOLUME_LOW_STEPS : SkyFrame3D.VOLUME_HIGH_STEPS) + "\n";
 		program = gl.createProgram();
 		if (program == null) throw "扩展天空着色程序创建失败";
 		try {
@@ -715,7 +748,7 @@ class SkyProgram3D {
 			_gl.uniform3f(_cameraPos, light.params[28], light.params[29], light.params[30]);
 			_gl.uniform1f(_volumeOrtho, light.params[3] > 0.5 ? 1.0 : 0.0);
 			_gl.uniform4f(_volumeA, plan.volumeBaseHeight, plan.volumeThickness, 1.0 / Math.max(plan.volumeWorldScale, 0.001), plan.volumeCoverage);
-			_gl.uniform4f(_volumeB, plan.volumeDensity, plan.volumeOffsetX, plan.volumeOffsetY, 0);
+			_gl.uniform4f(_volumeB, plan.volumeDensity, plan.volumeOffsetX, plan.volumeOffsetY, plan.volumePixelScale);
 		}
 	}
 

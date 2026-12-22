@@ -300,7 +300,7 @@ class DirectRenderer3D {
 			if (_skyPlan.volumeMode == 0) _volumeNoiseFailed = false;
 		} else if (_volumeNoise == null && !_volumeNoiseFailed) {
 			try {
-				_volumeNoise = VolumeNoise3D.create();
+				_volumeNoise = VolumeNoise3D.create(_caps.maxTextureSize);
 			} catch (_:Dynamic) {
 				_volumeNoiseFailed = true;
 			}
@@ -336,6 +336,11 @@ class DirectRenderer3D {
 			shadowEffect = _qualityAllowShadows && _environment.sun.shadows && _environment.sun.intensity > 0 && _environment.sun.shadowStrength > 0;
 			if (_lighting == null) _lighting = new FrameLighting3D();
 			_lighting.update(_environment, camera, _viewProjection, localLights, shadowEffect);
+			if (_skyPlan.volumeMode != 0) {
+				// 正交镜头直接传每像素世界高度，透视镜头传单位距离处的像素高度。
+				var span:Float = camera.orthographicHeight > 0 ? -camera.orthographicHeight : 2 * Math.tan(camera.fieldOfView * Math.PI / 360);
+				_skyPlan.volumePixelScale = span / (clockwise ? width : height);
+			}
 		}
 		_effectiveLocalLights = localLights;
 		if (!shadowEffect) {

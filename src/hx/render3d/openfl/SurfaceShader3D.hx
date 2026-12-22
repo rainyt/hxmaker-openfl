@@ -177,9 +177,9 @@ class SurfaceShader3D {
 			vec2 wind = fract(uCloudShadowB.yz);
 			vec2 uv = fract(p.xz * uCloudShadowA.z + wind);
 			vec4 n = texture2D(uCloudNoise, uv);
-			float field = n.r * 0.55 + n.g * 0.25 + n.a * 0.20;
+			float field = mix(n.g, n.r, 0.70);
 			float cover = clamp(uCloudShadowA.w, 0.0, 1.0);
-			float mask = smoothstep(1.0 - cover, 1.0 - cover + 0.28, field);
+			float mask = smoothstep(1.0 - cover, 1.0 - cover + 0.19, field);
 			float density = clamp(uCloudShadowB.x, 0.0, 4.0);
 			float strength = clamp(uCloudShadowB.w, 0.0, 1.0);
 			float fade = smoothstep(0.02, 0.12, sunDir.y);
