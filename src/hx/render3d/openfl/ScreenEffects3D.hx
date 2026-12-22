@@ -86,6 +86,7 @@ class ScreenEffects3D {
 	private var _programs:Array<ScreenProgram3D> = [null,null,null,null,null];
 	private var _skyPrograms:Map<Int, SkyProgram3D> = new Map();
 	private var _skyFailures:Map<Int, String> = new Map();
+	private var _skyFallbacks:Map<Int, String> = new Map();
 	private var _skyDrawFailure:Bool = false;
 	private var _skyDrawVariant:Int = -1;
 	private var _skyDrawCube0:CubeTexture3D;
@@ -179,6 +180,8 @@ class ScreenEffects3D {
 		plan.tex1 = null;
 		plan.clouds = OFF;
 		plan.sunEnabled = plan.moonEnabled = false;
+		plan.starsMode = plan.atmosphereMode = 0;
+		plan.starsStats = plan.atmosphereStats = "off";
 		if (cubeMode && plan.cube0 != null) {
 			plan.mode = SkyFrame3D.MODE_CUBE;
 			plan.tex0 = null;
@@ -199,16 +202,75 @@ class ScreenEffects3D {
 		drawBasicSky(env, light, frame, plan);
 	}
 
-	/** 扩展天空只增加一次全屏三角形提交；失败时回退基础天空并缓存原因，避免逐帧重试编译。 */
+	/** 两层失败时按 P2 变体缓存合并原因，避免逐帧拼接字符串。 */
+	private function cacheP1Failure(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D, p2Reason:String, p1Reason:String):String {
+		var combined:String = _skyFallbacks.get(plan.variant);
+		if (combined == null) {
+			combined = p2Reason + "；" + p1Reason;
+			_skyFallbacks.set(plan.variant, combined);
+		}
+		fallbackBasicSky(env, light, frame, plan);
+		plan.warning = combined;
+		return combined;
+	}
+
+	/** P2 变体失败时优先尝试同一基础天空的 P1 变体，仅在其也不可用时回退基础路径。 */
+	private function drawP1Sky(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D, p2Reason:String):String {
+		var variant:Int = plan.variant & ~((3 << 7) | (3 << 9));
+		plan.starsMode = plan.atmosphereMode = 0;
+		plan.starsStats = plan.atmosphereStats = "off";
+		var p1Reason:String = _skyFailures.get(variant);
+		if (p1Reason != null) return cacheP1Failure(env, light, frame, plan, p2Reason, p1Reason);
+		var program:SkyProgram3D = _skyPrograms.get(variant);
+		if (program == null) {
+			try {
+				program = new SkyProgram3D(_gl, variant);
+				_skyPrograms.set(variant, program);
+			} catch (error:Dynamic) {
+				p1Reason = "P1 天空着色器不可用，已回退基础天空：" + Std.string(error);
+				_skyFailures.set(variant, p1Reason);
+				return cacheP1Failure(env, light, frame, plan, p2Reason, p1Reason);
+			}
+		}
+		try {
+			bindQuad();
+			_gl.useProgram(program.program);
+			program.apply(env, light, plan, _textures, frame);
+			_bridge.sky(true);
+			_gl.drawArrays(_gl.TRIANGLES, 0, 3);
+			_bridge.sky(false);
+			clearSkyFailure();
+			plan.warning = p2Reason;
+			return p2Reason;
+		} catch (error:Dynamic) {
+			_bridge.sky(false);
+			p1Reason = "P1 天空绘制失败，已回退基础天空：" + Std.string(error);
+			_skyFailures.set(variant, p1Reason);
+			return cacheP1Failure(env, light, frame, plan, p2Reason, p1Reason);
+		}
+	}
+
+	/** 扩展天空只增加一次全屏三角形提交；编译/绘制失败缓存原因，P2 优先回退 P1 变体再回退基础天空。 */
 	public function sky(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D):String {
 		if (!plan.extended) {
 			clearSkyFailure();
 			drawBasicSky(env, light, frame, plan);
 			return null;
 		}
+		var p2Active:Bool = plan.starsMode != 0 || plan.atmosphereMode != 0;
+		if (p2Active) {
+			var cachedFallback:String = _skyFallbacks.get(plan.variant);
+			if (cachedFallback != null) {
+				clearSkyFailure();
+				fallbackBasicSky(env, light, frame, plan);
+				plan.warning = cachedFallback;
+				return cachedFallback;
+			}
+		}
 		var reason:String = _skyFailures.get(plan.variant);
 		if (reason != null) {
 			clearSkyFailure();
+			if (p2Active) return drawP1Sky(env, light, frame, plan, reason);
 			fallbackBasicSky(env, light, frame, plan);
 			return reason;
 		}
@@ -226,6 +288,11 @@ class ScreenEffects3D {
 				program = new SkyProgram3D(_gl, plan.variant);
 				_skyPrograms.set(plan.variant, program);
 			} catch (error:Dynamic) {
+				if (p2Active) {
+					reason = "星空/大气着色器不可用，已回退 P1 天空：" + Std.string(error);
+					_skyFailures.set(plan.variant, reason);
+					return drawP1Sky(env, light, frame, plan, reason);
+				}
 				reason = "扩展天空着色器不可用，已回退基础天空：" + Std.string(error);
 				_skyFailures.set(plan.variant, reason);
 				fallbackBasicSky(env, light, frame, plan);
@@ -243,6 +310,12 @@ class ScreenEffects3D {
 			return null;
 		} catch (error:Dynamic) {
 			_bridge.sky(false);
+			if (p2Active) {
+				reason = "星空/大气绘制失败，已回退 P1 天空：" + Std.string(error);
+				_skyFailures.set(plan.variant, reason);
+				clearSkyFailure();
+				return drawP1Sky(env, light, frame, plan, reason);
+			}
 			reason = "扩展天空绘制失败，已回退基础天空：" + Std.string(error);
 			_skyDrawFailure = true;
 			_skyDrawVariant = plan.variant;
@@ -303,6 +376,7 @@ class ScreenEffects3D {
 		for (program in _skyPrograms) if (program != null) program.dispose();
 		_skyPrograms.clear();
 		_skyFailures.clear();
+		_skyFallbacks.clear();
 		clearSkyFailure();
 	}
 }

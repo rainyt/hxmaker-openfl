@@ -8,7 +8,7 @@ import hx.material3d.CubeTexture3D;
 import hx.material3d.Texture3D;
 import hx.render3d.QualityTier3D;
 
-/** 每帧复用的天空解析结果，统一处理模式、混合上限、日月方向、云档和画质约束。 */
+/** 每帧复用的天空解析结果，统一处理模式、混合上限、日月方向、云档、P2 星空/大气和画质约束。 */
 class SkyFrame3D {
 	public static inline var MODE_GRADIENT:Int = 0;
 	public static inline var MODE_PANORAMA:Int = 1;
@@ -31,7 +31,7 @@ class SkyFrame3D {
 	public var cloudOffsetX:Float = 0;
 	public var cloudOffsetY:Float = 0;
 	public var sunEnabled:Bool = false;
-	public var sunFollow:Bool = false;
+	/** 有效太阳方向（世界空间单位向量），即使 sunVisible=false 也供大气/星空使用。 */
 	public var sunX:Float = 0;
 	public var sunY:Float = 1;
 	public var sunZ:Float = 0;
@@ -39,13 +39,24 @@ class SkyFrame3D {
 	public var sunRadius:Float = 2.2;
 	public var sunGlow:Float = 1;
 	public var moonEnabled:Bool = false;
-	public var moonFollow:Bool = false;
 	public var moonX:Float = 0;
 	public var moonY:Float = 1;
 	public var moonZ:Float = 0;
 	public var moonColor:Int = 0xdfe9ff;
 	public var moonRadius:Float = 1.6;
 	public var moonGlow:Float = 0.35;
+	/** 实际生效的 P2 星空/大气档位：0 关闭、1 低档、2 高档。 */
+	public var starsMode:Int = 0;
+	public var atmosphereMode:Int = 0;
+	public var starIntensity:Float = 1;
+	public var starDensity:Float = 0.55;
+	public var starPhase:Float = 0;
+	public var starTwinkle:Float = 0;
+	public var atmosphereIntensity:Float = 1;
+	public var atmosphereHaze:Float = 0.35;
+	public var atmosphereForward:Float = 0.65;
+	public var starsStats:String = "off";
+	public var atmosphereStats:String = "off";
 	public var extended:Bool = false;
 	public var variant:Int = 0;
 	public var statsMode:String = null;
@@ -62,7 +73,9 @@ class SkyFrame3D {
 		tex0 = tex1 = null;
 		blend = 0;
 		clouds = OFF;
-		sunEnabled = moonEnabled = sunFollow = moonFollow = false;
+		sunEnabled = moonEnabled = false;
+		starsMode = atmosphereMode = 0;
+		starsStats = atmosphereStats = "off";
 		extended = false;
 		variant = 0;
 		statsMode = null;
@@ -80,7 +93,6 @@ class SkyFrame3D {
 		tex0 = tex1 = null;
 		blend = 0;
 		sunEnabled = moonEnabled = false;
-		sunFollow = moonFollow = false;
 		var procedural:Bool = sky != null && sky.procedural;
 		var primaryCube:CubeTexture3D = env.skyCube;
 		var primaryTex:Texture3D = env.skyTexture;
@@ -139,22 +151,44 @@ class SkyFrame3D {
 			cloudOffsetY = Math.isFinite(sky.cloudOffsetY) ? sky.cloudOffsetY : 0;
 		}
 
-		if (sky != null && sky.sunVisible) {
+		var p2Stars:Bool = false;
+		var p2Atmo:Bool = false;
+		if (sky != null) {
+			if (procedural) {
+				p2Stars = sky.stars;
+				p2Atmo = sky.atmosphere;
+			} else if ((sky.stars || sky.atmosphere) && warning == null) {
+				warning = "星空与大气仅支持程序化天空，已忽略";
+			}
+		}
+		// 低档正常回退 P1，不解析 P2 方向/参数，也不写降级警告；旧 P1 无 P2 请求时保持原路径。
+		var p2Active:Bool = (p2Stars || p2Atmo) && effectiveTier != LOW;
+		var solarNeeded:Bool = sky != null && (sky.sunVisible || p2Active);
+		var solarOk:Bool = false;
+		if (solarNeeded) {
 			var ok:Bool = false;
 			if (sky.sunFollowMainLight) {
 				if (env.sun != null && env.sun.direction != null) {
 					var d:Vector3D = env.sun.direction;
 					ok = setDirection(-d.x, -d.y, -d.z, true);
 				}
-				sunFollow = true;
 			} else if (sky.sunDirection != null) {
 				var d:Vector3D = sky.sunDirection;
 				ok = setDirection(d.x, d.y, d.z, true);
 			}
-			sunEnabled = ok;
-			sunColor = sky.sunColor;
-			sunRadius = safeRange(sky.sunRadius, 0.05, 25, 2.2);
-			sunGlow = safeRange(sky.sunGlow, 0, 8, 1);
+			solarOk = ok;
+			if (sky.sunVisible) {
+				sunEnabled = ok;
+				sunColor = sky.sunColor;
+				sunRadius = safeRange(sky.sunRadius, 0.05, 25, 2.2);
+				sunGlow = safeRange(sky.sunGlow, 0, 8, 1);
+			}
+			if (!ok && p2Active) {
+				// 无效太阳方向时提供有界的地平线下方向，确保 P2 变体不会读到上一帧残留。
+				sunX = 0;
+				sunY = -1;
+				sunZ = 0;
+			}
 		}
 		if (sky != null && sky.moonVisible) {
 			var ok:Bool = false;
@@ -163,7 +197,6 @@ class SkyFrame3D {
 					var d:Vector3D = env.sun.direction;
 					ok = setDirection(-d.x, -d.y, -d.z, false);
 				}
-				moonFollow = true;
 			} else if (sky.moonDirection != null) {
 				var d:Vector3D = sky.moonDirection;
 				ok = setDirection(d.x, d.y, d.z, false);
@@ -174,10 +207,47 @@ class SkyFrame3D {
 			moonGlow = safeRange(sky.moonGlow, 0, 8, 0.35);
 		}
 
+		if (p2Stars || p2Atmo) {
+			if (effectiveTier == LOW) {
+				starsMode = atmosphereMode = 0;
+				starsStats = atmosphereStats = "off";
+			} else {
+				var starsRequested:Bool = p2Stars;
+				var atmoActive:Bool = false;
+				if (p2Atmo) {
+					if (!solarOk) {
+						if (warning == null) warning = "大气缺少有效太阳方向，已回退程序化天空";
+					} else {
+						atmosphereIntensity = safeRange(sky.atmosphereIntensity, 0, 1, 1);
+						atmosphereHaze = safeRange(sky.atmosphereHaze, 0, 1, 0.35);
+						atmosphereForward = safeRange(sky.atmosphereForward, 0, 1, 0.65);
+						atmoActive = atmosphereIntensity > 0;
+					}
+				}
+				if (starsRequested) {
+					starIntensity = safeRange(sky.starIntensity, 0, 4, 1);
+					starDensity = safeRange(sky.starDensity, 0, 1, 0.55);
+					var phase:Float = sky.starPhase;
+					starPhase = Math.isFinite(phase) ? phase - Math.floor(phase) : 0;
+					starTwinkle = safeRange(sky.starTwinkle, 0, 1, 0);
+					if (starIntensity <= 0 || starDensity <= 0) starsRequested = false;
+				}
+				var p2Low:Bool = effectiveTier == MEDIUM;
+				starsMode = starsRequested ? (p2Low ? 1 : 2) : 0;
+				atmosphereMode = atmoActive ? (p2Low ? 1 : 2) : 0;
+				starsStats = starsMode == 1 ? "low" : starsMode == 2 ? "high" : "off";
+				atmosphereStats = atmosphereMode == 1 ? "low" : atmosphereMode == 2 ? "high" : "off";
+			}
+		} else if ((starsMode | atmosphereMode) != 0) {
+			starsMode = atmosphereMode = 0;
+			starsStats = atmosphereStats = "off";
+		}
+
 		extended = sky != null && (mode == MODE_PROCEDURAL || mode == MODE_CUBE_BLEND || mode == MODE_PANORAMA_BLEND
-			|| clouds != OFF || sunEnabled || moonEnabled);
+			|| clouds != OFF || sunEnabled || moonEnabled || starsMode != 0 || atmosphereMode != 0);
 		var cloudBits:Int = clouds == LOW ? 1 : clouds == HIGH ? 2 : 0;
-		variant = mode | (cloudBits << 3) | (sunEnabled ? 32 : 0) | (moonEnabled ? 64 : 0);
+		variant = mode | (cloudBits << 3) | (sunEnabled ? 32 : 0) | (moonEnabled ? 64 : 0)
+			| (starsMode << 7) | (atmosphereMode << 9);
 		statsMode = switch (mode) {
 			case MODE_PROCEDURAL: "procedural";
 			case MODE_CUBE: "cube";
@@ -185,7 +255,7 @@ class SkyFrame3D {
 			case MODE_CUBE_BLEND: "cubeBlend";
 			case MODE_PANORAMA_BLEND: "panoramaBlend";
 			default: "gradient";
-		}
+		};
 		textureReads = mode == MODE_CUBE_BLEND || mode == MODE_PANORAMA_BLEND ? 2 : mode == MODE_CUBE || mode == MODE_PANORAMA ? 1 : 0;
 	}
 

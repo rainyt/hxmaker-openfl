@@ -373,9 +373,9 @@ class DirectRenderer3D {
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls);
 		if (_skyCalls > 0 && _skyPlan.statsMode != null)
 			scene.stats.recordSky(_skyPlan.statsMode, _skyPlan.blend, _skyPlan.clouds, _skyPlan.textureReads,
-				_skyPlan.sunEnabled, _skyPlan.moonEnabled, _skyWarning);
+				_skyPlan.sunEnabled, _skyPlan.moonEnabled, _skyPlan.starsStats, _skyPlan.atmosphereStats, _skyWarning);
 		else
-			scene.stats.recordSky(null, 0, OFF, 0, false, false, _skyError ?? _skyWarning);
+			scene.stats.recordSky(null, 0, OFF, 0, false, false, null, null, _skyError ?? _skyWarning);
 		var effectiveShadowSize:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
 		var effectiveLocal:Int = _withNormals && lit && !_lightDisabled ? _effectiveLocalLights : 0;
 		#if hxmaker_3d_profile

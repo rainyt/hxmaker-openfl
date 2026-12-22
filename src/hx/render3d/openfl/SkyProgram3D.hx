@@ -37,9 +37,22 @@ class SkyProgram3D {
 		uniform vec3 uHorizon;
 		#endif
 		#ifdef BASE_PROCEDURAL
-		uniform vec3 uZenith;
-		uniform vec3 uHorizon;
-		uniform vec3 uGround;
+		uniform vec4 uZenith;
+		uniform vec4 uHorizon;
+		uniform vec4 uGround;
+		#endif
+		#ifdef SOLAR
+		uniform vec3 uSolarDir;
+		#endif
+		#ifdef CELESTIAL
+		uniform vec4 uDisc;
+		#endif
+		#ifdef SUN
+		uniform vec4 uSolarColorGlow;
+		#endif
+		#ifdef MOON
+		uniform vec3 uMoonDir;
+		uniform vec4 uMoonColorGlow;
 		#endif
 		#ifdef BASE_CUBE
 		uniform samplerCube uCube0;
@@ -54,16 +67,6 @@ class SkyProgram3D {
 		uniform sampler2D uImage1;
 		uniform float uBlend;
 		#endif
-		#endif
-		#ifdef SUN
-		uniform vec3 uSunDir;
-		uniform vec3 uSunColor;
-		uniform vec4 uSunParams;
-		#endif
-		#ifdef MOON
-		uniform vec3 uMoonDir;
-		uniform vec3 uMoonColor;
-		uniform vec4 uMoonParams;
 		#endif
 		#ifdef ROTATE_RAY
 		uniform vec4 uRotationOffset;
@@ -103,10 +106,103 @@ class SkyProgram3D {
 		}
 		#endif
 		#endif
-		float skyDisc(float d, vec4 params) {
-			float edge = max(params.x - params.y, 0.0001);
-			float t = clamp((d - params.y) / edge, 0.0, 1.0);
-			return t * t * (3.0 - 2.0 * t) * params.w;
+		#ifdef STARS
+		uniform vec4 uStars;
+		vec2 starHash(vec2 p) {
+			vec2 q = fract(p * vec2(0.1371, 0.1173));
+			q = fract(q * vec2(6.31, 4.71) + vec2(0.23, 0.67));
+			q = fract(q + q.yx * vec2(2.93, 5.17) + vec2(0.41, 0.19));
+			float h1 = fract(q.x * q.y * 2.71 + q.x * 1.51 + q.y * 2.17);
+			float h2 = fract(q.y * q.x * 4.93 + q.y * 1.87 + q.x * 3.11);
+			return vec2(h1, h2);
+		}
+		vec3 starLayer(vec2 uv, float density, float phase, float twinkle) {
+			vec2 cell = floor(uv);
+			vec2 f = fract(uv);
+			vec2 a = starHash(cell + vec2(0.37, 1.13));
+			vec2 b = starHash(cell + vec2(2.71, 0.41));
+			float exists = 1.0 - step(clamp(density, 0.0, 1.0) * 0.52, a.x);
+			// 星位混合现有散列，避免与存在阈值 a.x 相关形成横向条带，且不随密度或相位改变。
+			vec2 center = vec2(0.18, 0.18) + fract(vec2(5.71, 7.31) * a.y + vec2(3.13, 11.17) * b.yx) * 0.64;
+			vec2 d = f - center;
+			float radius = mix(0.020, 0.052, b.x * b.x);
+			float r2 = radius * radius;
+			float dist2 = dot(d, d);
+			float core = clamp(1.0 - dist2 / r2, 0.0, 1.0);
+			float halo = clamp(1.0 - dist2 / (r2 * 5.0), 0.0, 1.0);
+			float light = core * core * 0.9 + halo * halo * 0.18;
+			float brightness = mix(0.35, 1.0, b.y * b.y);
+			float w = fract(phase + b.x + a.y * 0.43);
+			float tri = 1.0 - abs(w * 2.0 - 1.0);
+			float tw = mix(1.0, 0.55 + 0.45 * tri, clamp(twinkle, 0.0, 1.0));
+			vec3 tint = mix(vec3(0.72, 0.83, 1.0), vec3(1.0, 0.86, 0.68), b.y);
+			return tint * (exists * light * brightness * tw);
+		}
+		vec3 starField(vec2 p, float density, float phase, float twinkle) {
+			vec3 result = starLayer(p * 17.0 + vec2(3.7, 9.1), density, phase, twinkle);
+			result += starLayer(p.yx * 29.0 + vec2(12.4, 5.3), density, phase + 0.31, twinkle) * 0.72;
+			#ifndef STARS_LOW
+			result += starLayer(p * 47.0 + vec2(23.9, 17.7), density, phase + 0.63, twinkle) * 0.52;
+			#endif
+			return result;
+		}
+		#endif
+		#ifdef ATMOS
+		vec3 skyAtmosphere(vec3 ray, vec3 groundColor) {
+			vec3 sun = uSolarDir;
+			float sunY = clamp(sun.y, -1.0, 1.0);
+			float day = smoothstep(-0.12, 0.26, sunY);
+			float twilight = smoothstep(-0.22, 0.04, sunY) * (1.0 - smoothstep(0.08, 0.36, sunY));
+			float haze = clamp(uGround.b, 0.0, 1.0);
+			float forward = clamp(uGround.a, 0.0, 1.0);
+			float glowFade = smoothstep(-0.22, 0.05, sunY);
+			float up = clamp(ray.y, 0.0, 1.0);
+			vec3 zenithDay = vec3(0.075, 0.23, 0.67);
+			vec3 horizonDay = vec3(0.60, 0.78, 0.96);
+			vec3 zenithNight = vec3(0.008, 0.014, 0.040);
+			vec3 horizonNight = vec3(0.028, 0.050, 0.105);
+			vec3 zenithDusk = vec3(0.15, 0.14, 0.40);
+			vec3 horizonDusk = vec3(0.95, 0.37, 0.12);
+			vec3 zenith = mix(zenithNight, zenithDay, day);
+			zenith = mix(zenith, zenithDusk, twilight * 0.45);
+			vec3 horizon = mix(horizonNight, horizonDay, day);
+			horizon = mix(horizon, horizonDusk, twilight * (0.55 + 0.35 * haze));
+			vec2 sunH = sun.xz;
+			vec2 rayH = ray.xz;
+			float sl = max(length(sunH), 0.0001);
+			float rl = max(length(rayH), 0.0001);
+			float az = max(dot(rayH / rl, sunH / sl), 0.0);
+			float lowSky = 1.0 - up;
+			lowSky = lowSky * lowSky;
+			lowSky = lowSky * lowSky;
+			horizon = mix(horizon, vec3(1.0, 0.56, 0.26), twilight * lowSky * az * az * 0.65);
+			#ifdef ATMOS_LOW
+			float vGrad = sqrt(up);
+			#else
+			float vGrad = pow(up + 0.0001, 0.42);
+			#endif
+			vec3 color = mix(horizon, zenith, vGrad);
+			color = mix(color, horizonDay * mix(0.35, 1.0, day), lowSky * haze * 0.42 * (0.4 + 0.6 * day));
+			float cosTheta = max(dot(ray, sun), 0.0);
+			float c2 = cosTheta * cosTheta;
+			#ifdef ATMOS_LOW
+			float mie = c2 * c2;
+			#else
+			float mie = c2 * c2 * c2;
+			mie += pow(cosTheta + 0.0001, 24.0) * forward * 0.8;
+			#endif
+			float lowBoost = mix(1.0, 1.6, twilight);
+			color += vec3(1.0, 0.72, 0.42) * (mie * (0.25 + 0.75 * forward) * lowBoost * (0.35 + 0.65 * day) * glowFade * 0.85);
+			float below = smoothstep(0.0, 1.0, clamp(-ray.y * 2.3, 0.0, 1.0));
+			vec3 groundTint = groundColor * mix(0.35, 1.0, day);
+			color = mix(color, groundTint, below);
+			return color;
+		}
+		#endif
+		float skyDisc(float d, float cosInner, float cosOuter) {
+			float edge = max(cosInner - cosOuter, 0.0001);
+			float t = clamp((d - cosOuter) / edge, 0.0, 1.0);
+			return t * t * (3.0 - 2.0 * t);
 		}
 		void main() {
 			vec2 xy = vUV * 2.0 - 1.0;
@@ -121,9 +217,16 @@ class SkyProgram3D {
 			vec3 color = mix(uHorizon, uZenith, smoothstep(-0.06, 0.45, rayRot.y));
 			#endif
 			#ifdef BASE_PROCEDURAL
-			vec3 up = mix(uHorizon, uZenith, smoothstep(0.0, 1.0, max(rayRot.y, 0.0)));
+			vec3 zenithColor = uZenith.rgb;
+			vec3 horizonColor = uHorizon.rgb;
+			vec3 groundColor = vec3(uZenith.w, uHorizon.w, uGround.r);
+			vec3 upColor = mix(horizonColor, zenithColor, smoothstep(0.0, 1.0, max(rayRot.y, 0.0)));
 			float down = smoothstep(0.0, 1.0, clamp(-rayRot.y * 2.3, 0.0, 1.0));
-			vec3 color = mix(up, uGround, down);
+			vec3 color = mix(upColor, groundColor, down);
+			#ifdef ATMOS
+			vec3 atmoColor = skyAtmosphere(ray, groundColor);
+			color = mix(color, atmoColor, clamp(uGround.g, 0.0, 1.0));
+			#endif
 			#endif
 			#ifdef BASE_CUBE
 			vec3 color = textureCube(uCube0, rayRot).rgb;
@@ -138,17 +241,51 @@ class SkyProgram3D {
 			color = mix(color, texture2D(uImage1, skyUV).rgb, uBlend);
 			#endif
 			#endif
+			float sunDot = 0.0;
+			float sunDisc = 0.0;
+			#ifdef P2_SKY
+			float baseLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+		#endif
+		#ifdef SUN
+			sunDot = max(dot(ray, uSolarDir), 0.0);
+			sunDisc = skyDisc(sunDot, uDisc.x, uDisc.y);
+			#endif
+			float moonDot = 0.0;
+			float moonDisc = 0.0;
+			#ifdef MOON
+			moonDot = max(dot(ray, uMoonDir), 0.0);
+			moonDisc = skyDisc(moonDot, uDisc.z, uDisc.w);
+			#endif
+			#ifdef STARS
+			if (ray.y > 0.0) {
+				float horizonFade = smoothstep(0.0, 0.20, ray.y);
+				float dark = 1.0 - smoothstep(0.12, 0.42, baseLum);
+				float vis = horizonFade * dark;
+				#ifdef SOLAR
+				float solarY = clamp(uSolarDir.y, -1.0, 1.0);
+				vis *= 1.0 - smoothstep(-0.12, 0.10, solarY);
+				#endif
+				vis *= 1.0 - clamp(max(sunDisc, moonDisc), 0.0, 1.0);
+				if (vis > 0.001) {
+					vec2 sp = rayRot.xz / (1.0 + rayRot.y);
+					vec3 starCol = starField(sp, uStars.y, uStars.z, uStars.w);
+					color += starCol * (uStars.x * vis);
+				}
+			}
+			#endif
 			#ifdef SUN
-			float sdot = max(dot(ray, uSunDir), 0.0);
-			float sdisc = skyDisc(sdot, uSunParams);
-			float sglow = (pow(sdot + 0.00001, 48.0) * 0.8 + pow(sdot + 0.00001, 8.0) * 0.22) * uSunParams.z;
-			color += uSunColor * (sdisc * 1.6 + sglow * (1.0 - sdisc * 0.4));
+			float sglow = (pow(sunDot + 0.00001, 48.0) * 0.8 + pow(sunDot + 0.00001, 8.0) * 0.22) * uSolarColorGlow.w;
+			#ifdef P2_SKY
+			// P2 日轮与光晕只保留在地平线上方，太阳落到地平线下后连同光晕平滑隐藏；P1 保持旧外观。
+			float sunHorizon = smoothstep(-0.02, 0.05, ray.y) * smoothstep(-0.03, 0.04, uSolarDir.y);
+			sunDisc *= sunHorizon;
+			sglow *= sunHorizon;
+			#endif
+			color += uSolarColorGlow.rgb * (sunDisc * 1.6 + sglow * (1.0 - sunDisc * 0.4));
 			#endif
 			#ifdef MOON
-			float mdot = max(dot(ray, uMoonDir), 0.0);
-			float mdisc = skyDisc(mdot, uMoonParams);
-			float mglow = (pow(mdot + 0.00001, 64.0) * 0.55 + pow(mdot + 0.00001, 10.0) * 0.12) * uMoonParams.z;
-			color += uMoonColor * (mdisc * 1.15 + mglow * (1.0 - mdisc * 0.5));
+			float mglow = (pow(moonDot + 0.00001, 64.0) * 0.55 + pow(moonDot + 0.00001, 10.0) * 0.12) * uMoonColorGlow.w;
+			color += uMoonColorGlow.rgb * (moonDisc * 1.15 + mglow * (1.0 - moonDisc * 0.5));
 			#endif
 			#ifdef CLOUDS
 			if (ray.y > 0.005) {
@@ -164,11 +301,24 @@ class SkyProgram3D {
 				float mask = smoothstep(threshold, upper, n) * step(0.0001, cover);
 				vec3 cloudDark = vec3(0.48, 0.54, 0.65);
 				vec3 cloudLight = vec3(0.88, 0.90, 0.95);
+				#ifdef P2_SKY
+				float cloudNight = 1.0 - smoothstep(0.10, 0.42, baseLum);
+				cloudDark = mix(cloudDark, vec3(0.045, 0.060, 0.100), cloudNight);
+				cloudLight = mix(cloudLight, vec3(0.14, 0.18, 0.27), cloudNight);
 				#ifdef SUN
-				cloudLight = mix(cloudLight, uSunColor, 0.18);
+				cloudLight = mix(cloudLight, uSolarColorGlow.rgb, 0.20 * (1.0 - cloudNight));
+				#endif
+				#else
+				#ifdef SUN
+				cloudLight = mix(cloudLight, uSolarColorGlow.rgb, 0.18);
+				#endif
 				#endif
 				vec3 cloudColor = mix(cloudDark, cloudLight, shade);
+				#ifdef P2_SKY
+				color = mix(color, cloudColor, mask * fade);
+				#else
 				color = mix(color, cloudColor, mask * fade * 0.88);
+				#endif
 			}
 			#endif
 			gl_FragColor = vec4(color * uSkySettings.rgb * uSkySettings.w, 1.0);
@@ -180,6 +330,9 @@ class SkyProgram3D {
 	public var cloudMode(default, null):Int;
 	public var hasSun(default, null):Bool;
 	public var hasMoon(default, null):Bool;
+	public var hasSolar(default, null):Bool;
+	public var starsMode(default, null):Int;
+	public var atmosphereMode(default, null):Int;
 	private var _gl:WebGLRenderContext;
 	private var _rotateRay:Bool = false;
 	private var _inverse:GLUniformLocation;
@@ -187,19 +340,19 @@ class SkyProgram3D {
 	private var _zenith:GLUniformLocation;
 	private var _horizon:GLUniformLocation;
 	private var _ground:GLUniformLocation;
+	private var _solarDir:GLUniformLocation;
+	private var _disc:GLUniformLocation;
+	private var _solarColorGlow:GLUniformLocation;
+	private var _moonDir:GLUniformLocation;
+	private var _moonColorGlow:GLUniformLocation;
 	private var _cube0:GLUniformLocation;
 	private var _cube1:GLUniformLocation;
 	private var _image0:GLUniformLocation;
 	private var _image1:GLUniformLocation;
 	private var _blend:GLUniformLocation;
-	private var _sunDir:GLUniformLocation;
-	private var _sunColor:GLUniformLocation;
-	private var _sunParams:GLUniformLocation;
-	private var _moonDir:GLUniformLocation;
-	private var _moonColor:GLUniformLocation;
-	private var _moonParams:GLUniformLocation;
 	private var _rotationOffset:GLUniformLocation;
 	private var _cloud:GLUniformLocation;
+	private var _stars:GLUniformLocation;
 
 	public function new(gl:WebGLRenderContext, variant:Int) {
 		_gl = gl;
@@ -207,9 +360,18 @@ class SkyProgram3D {
 		cloudMode = (variant >> 3) & 3;
 		hasSun = ((variant >> 5) & 1) != 0;
 		hasMoon = ((variant >> 6) & 1) != 0;
+		starsMode = (variant >> 7) & 3;
+		atmosphereMode = (variant >> 9) & 3;
+		// P2 变体位只对程序化天空生效，非程序化组合防御性归零，避免编译无效的 P2 着色器。
+		if (base != SkyFrame3D.MODE_PROCEDURAL) {
+			starsMode = 0;
+			atmosphereMode = 0;
+		}
+		hasSolar = hasSun || atmosphereMode != 0 || starsMode != 0;
 		blendMode = base == SkyFrame3D.MODE_CUBE_BLEND || base == SkyFrame3D.MODE_PANORAMA_BLEND;
 		_rotateRay = base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND
-			|| base == SkyFrame3D.MODE_PANORAMA || base == SkyFrame3D.MODE_PANORAMA_BLEND || cloudMode != 0;
+			|| base == SkyFrame3D.MODE_PANORAMA || base == SkyFrame3D.MODE_PANORAMA_BLEND
+			|| cloudMode != 0 || starsMode != 0;
 		var defines:String = switch (base) {
 			case SkyFrame3D.MODE_PROCEDURAL: "#define BASE_PROCEDURAL\n";
 			case SkyFrame3D.MODE_PANORAMA, SkyFrame3D.MODE_PANORAMA_BLEND: "#define BASE_PANORAMA\n";
@@ -219,8 +381,15 @@ class SkyProgram3D {
 		if (blendMode) defines += "#define BLEND\n";
 		if (cloudMode == 1) defines += "#define CLOUDS\n#define CLOUDS_LOW\n";
 		else if (cloudMode == 2) defines += "#define CLOUDS\n#define CLOUDS_HIGH\n";
+		if (hasSolar) defines += "#define SOLAR\n";
+		if (hasSun || hasMoon) defines += "#define CELESTIAL\n";
 		if (hasSun) defines += "#define SUN\n";
 		if (hasMoon) defines += "#define MOON\n";
+		if (starsMode == 1) defines += "#define STARS\n#define STARS_LOW\n";
+		else if (starsMode == 2) defines += "#define STARS\n";
+		if (atmosphereMode == 1) defines += "#define ATMOS\n#define ATMOS_LOW\n";
+		else if (atmosphereMode == 2) defines += "#define ATMOS\n";
+		if (starsMode != 0 || atmosphereMode != 0) defines += "#define P2_SKY\n";
 		if (_rotateRay) defines += "#define ROTATE_RAY\n";
 		program = gl.createProgram();
 		if (program == null) throw "扩展天空着色程序创建失败";
@@ -238,6 +407,13 @@ class SkyProgram3D {
 				_horizon = uniform("uHorizon");
 			}
 			if (base == SkyFrame3D.MODE_PROCEDURAL) _ground = uniform("uGround");
+			if (hasSolar) _solarDir = uniform("uSolarDir");
+			if (hasSun || hasMoon) _disc = uniform("uDisc");
+			if (hasSun) _solarColorGlow = uniform("uSolarColorGlow");
+			if (hasMoon) {
+				_moonDir = uniform("uMoonDir");
+				_moonColorGlow = uniform("uMoonColorGlow");
+			}
 			if (base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND) {
 				_cube0 = uniform("uCube0");
 				if (blendMode) {
@@ -252,18 +428,9 @@ class SkyProgram3D {
 					_blend = uniform("uBlend");
 				}
 			}
-			if (hasSun) {
-				_sunDir = uniform("uSunDir");
-				_sunColor = uniform("uSunColor");
-				_sunParams = uniform("uSunParams");
-			}
-			if (hasMoon) {
-				_moonDir = uniform("uMoonDir");
-				_moonColor = uniform("uMoonColor");
-				_moonParams = uniform("uMoonParams");
-			}
 			if (_rotateRay) _rotationOffset = uniform("uRotationOffset");
 			if (cloudMode != 0) _cloud = uniform("uCloud");
+			if (starsMode != 0) _stars = uniform("uStars");
 			gl.useProgram(program);
 			if (base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND) {
 				gl.uniform1i(_cube0, 0);
@@ -305,34 +472,34 @@ class SkyProgram3D {
 		_gl.deleteShader(shader);
 	}
 
-	private function color(location:GLUniformLocation, value:Int):Void {
-		_gl.uniform3f(location, ((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255);
-	}
-
-	private function params(location:GLUniformLocation, radiusDegrees:Float, glow:Float):Void {
-		var radians:Float = radiusDegrees * Math.PI / 180;
-		var feather:Float = Math.max(0.006, radians * 0.35);
-		var cosInner:Float = Math.cos(radians);
-		var cosOuter:Float = Math.cos(Math.min(Math.PI * 0.9, radians + feather));
-		_gl.uniform4f(location, cosInner, cosOuter, glow, 1);
-	}
+	private static inline function red(color:Int):Float return ((color >> 16) & 255) / 255;
+	private static inline function green(color:Int):Float return ((color >> 8) & 255) / 255;
+	private static inline function blue(color:Int):Float return (color & 255) / 255;
 
 	public function apply(env:Environment3D, light:FrameLighting3D, plan:SkyFrame3D, textures:TextureCache3D, frame:Int):Void {
 		_gl.uniformMatrix4fv(_inverse, false, light.inverseVP);
 		var exposure:Float = env.skyExposure;
 		if (!Math.isFinite(exposure) || exposure < 0) exposure = 0;
 		else if (exposure > 8) exposure = 8;
-		_gl.uniform4f(_skySettings, ((env.skyTint >> 16) & 255) / 255, ((env.skyTint >> 8) & 255) / 255, (env.skyTint & 255) / 255, exposure);
+		_gl.uniform4f(_skySettings, red(env.skyTint), green(env.skyTint), blue(env.skyTint), exposure);
 		if (_rotateRay) {
 			var degrees:Float = Math.isFinite(env.skyRotationY) ? env.skyRotationY : 0;
 			var angle:Float = degrees * Math.PI / 180;
 			_gl.uniform4f(_rotationOffset, Math.cos(angle), Math.sin(angle), plan.cloudOffsetX, plan.cloudOffsetY);
 		}
-		if (base == SkyFrame3D.MODE_GRADIENT || base == SkyFrame3D.MODE_PROCEDURAL) {
-			color(_zenith, env.skyColor);
-			color(_horizon, env.horizonColor);
+		if (base == SkyFrame3D.MODE_GRADIENT) {
+			_gl.uniform3f(_zenith, red(env.skyColor), green(env.skyColor), blue(env.skyColor));
+			_gl.uniform3f(_horizon, red(env.horizonColor), green(env.horizonColor), blue(env.horizonColor));
 		}
-		if (base == SkyFrame3D.MODE_PROCEDURAL) color(_ground, env.sky != null ? env.sky.groundColor : env.horizonColor);
+		if (base == SkyFrame3D.MODE_PROCEDURAL) {
+			var groundColor:Int = env.sky != null ? env.sky.groundColor : env.horizonColor;
+			_gl.uniform4f(_zenith, red(env.skyColor), green(env.skyColor), blue(env.skyColor), red(groundColor));
+			_gl.uniform4f(_horizon, red(env.horizonColor), green(env.horizonColor), blue(env.horizonColor), green(groundColor));
+			var atmoStrength:Float = plan.atmosphereMode != 0 ? plan.atmosphereIntensity : 0;
+			var atmoHaze:Float = plan.atmosphereMode != 0 ? plan.atmosphereHaze : 0;
+			var atmoForward:Float = plan.atmosphereMode != 0 ? plan.atmosphereForward : 0;
+			_gl.uniform4f(_ground, blue(groundColor), atmoStrength, atmoHaze, atmoForward);
+		}
 		if (base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND) {
 			textures.bindCube(plan.cube0, frame, 0);
 			if (blendMode) textures.bindCube(plan.cube1, frame, 1);
@@ -343,17 +510,28 @@ class SkyProgram3D {
 			if (blendMode) textures.bind(plan.tex1, frame, 1);
 			if (blendMode) _gl.uniform1f(_blend, plan.blend);
 		}
-		if (hasSun) {
-			_gl.uniform3f(_sunDir, plan.sunX, plan.sunY, plan.sunZ);
-			color(_sunColor, plan.sunColor);
-			params(_sunParams, plan.sunRadius, plan.sunGlow);
+		if (hasSolar) _gl.uniform3f(_solarDir, plan.sunX, plan.sunY, plan.sunZ);
+		if (hasSun || hasMoon) {
+			var sunInner:Float = 0, sunOuter:Float = 0, moonInner:Float = 0, moonOuter:Float = 0;
+			if (hasSun) {
+				var sunRadians:Float = plan.sunRadius * Math.PI / 180;
+				sunInner = Math.cos(sunRadians);
+				sunOuter = Math.cos(Math.min(Math.PI * 0.9, sunRadians + Math.max(0.006, sunRadians * 0.35)));
+			}
+			if (hasMoon) {
+				var moonRadians:Float = plan.moonRadius * Math.PI / 180;
+				moonInner = Math.cos(moonRadians);
+				moonOuter = Math.cos(Math.min(Math.PI * 0.9, moonRadians + Math.max(0.006, moonRadians * 0.35)));
+			}
+			_gl.uniform4f(_disc, sunInner, sunOuter, moonInner, moonOuter);
 		}
+		if (hasSun) _gl.uniform4f(_solarColorGlow, red(plan.sunColor), green(plan.sunColor), blue(plan.sunColor), plan.sunGlow);
 		if (hasMoon) {
 			_gl.uniform3f(_moonDir, plan.moonX, plan.moonY, plan.moonZ);
-			color(_moonColor, plan.moonColor);
-			params(_moonParams, plan.moonRadius, plan.moonGlow);
+			_gl.uniform4f(_moonColorGlow, red(plan.moonColor), green(plan.moonColor), blue(plan.moonColor), plan.moonGlow);
 		}
 		if (cloudMode != 0) _gl.uniform3f(_cloud, plan.cloudScale, plan.cloudCoverage, plan.cloudSoftness);
+		if (starsMode != 0) _gl.uniform4f(_stars, plan.starIntensity, plan.starDensity, plan.starPhase, plan.starTwinkle);
 	}
 
 	public function dispose():Void {
