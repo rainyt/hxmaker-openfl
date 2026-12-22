@@ -4,6 +4,7 @@ import hx.geom.Vector3D;
 import hx.light.CloudQuality3D;
 import hx.light.Environment3D;
 import hx.light.Sky3D;
+import hx.light.VolumeClouds3D;
 import hx.material3d.CubeTexture3D;
 import hx.material3d.Texture3D;
 import hx.render3d.QualityTier3D;
@@ -57,6 +58,22 @@ class SkyFrame3D {
 	public var atmosphereForward:Float = 0.65;
 	public var starsStats:String = "off";
 	public var atmosphereStats:String = "off";
+	/** P3 体积云实际档位：0 关闭、1 低档 4 步、2 高档 8 步。 */
+	public var volumeMode:Int = 0;
+	public var volumeBaseHeight:Float = 16;
+	public var volumeThickness:Float = 12;
+	public var volumeWorldScale:Float = 160;
+	public var volumeCoverage:Float = 0.55;
+	public var volumeDensity:Float = 0.85;
+	public var volumeOffsetX:Float = 0;
+	public var volumeOffsetY:Float = 0;
+	public var volumeCloudShadow:Bool = false;
+	public var volumeCloudShadowStrength:Float = 0.72;
+	public var volumeSteps:Int = 0;
+	public var volumeReads:Int = 0;
+	public var volumeStats:String = "off";
+	/** P1 解析云回退请求；体积云激活时 clouds 实际为 OFF，失败时恢复此项。 */
+	public var fallbackClouds:CloudQuality3D = OFF;
 	public var extended:Bool = false;
 	public var variant:Int = 0;
 	public var statsMode:String = null;
@@ -76,6 +93,13 @@ class SkyFrame3D {
 		sunEnabled = moonEnabled = false;
 		starsMode = atmosphereMode = 0;
 		starsStats = atmosphereStats = "off";
+		volumeMode = 0;
+		volumeSteps = 0;
+		volumeReads = 0;
+		volumeCloudShadow = false;
+		volumeCloudShadowStrength = 0;
+		volumeStats = "off";
+		fallbackClouds = OFF;
 		extended = false;
 		variant = 0;
 		statsMode = null;
@@ -84,8 +108,9 @@ class SkyFrame3D {
 	}
 
 	/** 解析当前环境。只写入本对象的标量，不修改调用方的 Sky3D 或 Environment3D。 */
-	public function resolve(env:Environment3D, effectiveTier:QualityTier3D):Void {
+	public function resolve(env:Environment3D, effectiveTier:QualityTier3D, maxTextureSize:Int = 4096, textureSlots:Int = 8):Void {
 		active = true;
+		var hadP3:Bool = volumeMode != 0 || volumeCloudShadow || volumeSteps != 0;
 		var sky:Sky3D = env.sky;
 		warning = null;
 		extended = false;
@@ -151,6 +176,40 @@ class SkyFrame3D {
 			cloudOffsetY = Math.isFinite(sky.cloudOffsetY) ? sky.cloudOffsetY : 0;
 		}
 
+		var p3Candidate:Bool = false;
+		var p3Quality:CloudQuality3D = OFF;
+		var p3ShadowRequested:Bool = false;
+		if (sky != null && sky.volume != null) {
+			if (!procedural) {
+				if (warning == null) warning = "体积云仅支持程序化天空，已忽略";
+			} else if (effectiveTier != LOW) {
+				var v:VolumeClouds3D = sky.volume;
+				p3Quality = cloudValue(v.quality);
+				if (effectiveTier == MEDIUM && p3Quality == HIGH) p3Quality = LOW;
+				if (p3Quality != OFF) {
+					volumeBaseHeight = safeRange(v.baseHeight, 0, 500, 16);
+					volumeThickness = safeRange(v.thickness, 0.5, 200, 12);
+					volumeWorldScale = safeRange(v.worldScale, 1, 10000, 160);
+					volumeCoverage = safeRange(v.coverage, 0, 1, 0.55);
+					volumeDensity = safeRange(v.density, 0, 4, 0.85);
+					volumeOffsetX = wrapUnit(v.offsetX);
+					volumeOffsetY = wrapUnit(v.offsetY);
+					volumeCloudShadowStrength = safeRange(v.cloudShadowStrength, 0, 1, 0.72);
+					if (volumeCoverage > 0 && volumeDensity > 0) {
+						if (maxTextureSize < VolumeNoise3D.SIZE) {
+							if (warning == null) warning = "设备纹理尺寸不足，已关闭体积云";
+						} else {
+							p3Candidate = true;
+							p3ShadowRequested = v.cloudShadow && volumeCloudShadowStrength > 0;
+							if (p3ShadowRequested && textureSlots < 6) {
+								if (warning == null) warning = "纹理槽不足，已关闭云影";
+								p3ShadowRequested = false;
+							}
+						}
+					}
+				}
+			}
+		}
 		var p2Stars:Bool = false;
 		var p2Atmo:Bool = false;
 		if (sky != null) {
@@ -163,7 +222,7 @@ class SkyFrame3D {
 		}
 		// 低档正常回退 P1，不解析 P2 方向/参数，也不写降级警告；旧 P1 无 P2 请求时保持原路径。
 		var p2Active:Bool = (p2Stars || p2Atmo) && effectiveTier != LOW;
-		var solarNeeded:Bool = sky != null && (sky.sunVisible || p2Active);
+		var solarNeeded:Bool = sky != null && (sky.sunVisible || p2Active || p3Candidate);
 		var solarOk:Bool = false;
 		if (solarNeeded) {
 			var ok:Bool = false;
@@ -183,7 +242,7 @@ class SkyFrame3D {
 				sunRadius = safeRange(sky.sunRadius, 0.05, 25, 2.2);
 				sunGlow = safeRange(sky.sunGlow, 0, 8, 1);
 			}
-			if (!ok && p2Active) {
+			if (!ok && (p2Active || p3Candidate)) {
 				// 无效太阳方向时提供有界的地平线下方向，确保 P2 变体不会读到上一帧残留。
 				sunX = 0;
 				sunY = -1;
@@ -243,11 +302,38 @@ class SkyFrame3D {
 			starsStats = atmosphereStats = "off";
 		}
 
+		var p3Active:Bool = p3Candidate && solarOk;
+		if (p3Active) {
+			volumeMode = p3Quality == LOW ? 1 : 2;
+			volumeSteps = volumeMode == 1 ? 4 : 8;
+			volumeReads = volumeSteps;
+			volumeStats = volumeMode == 1 ? "low" : "high";
+			clouds = OFF;
+			if (p3ShadowRequested && sunY > 0.02) {
+				volumeCloudShadow = true;
+			} else {
+				volumeCloudShadow = false;
+				volumeCloudShadowStrength = 0;
+			}
+		} else {
+			if (p3Candidate && !solarOk && warning == null) warning = "体积云缺少有效太阳方向，已关闭体积云";
+			if (hadP3 || sky != null && sky.volume != null) {
+				volumeMode = 0;
+				volumeSteps = 0;
+				volumeReads = 0;
+				volumeCloudShadow = false;
+				volumeCloudShadowStrength = 0;
+				volumeStats = "off";
+			}
+			clouds = requestedClouds;
+		}
+		fallbackClouds = requestedClouds;
+
 		extended = sky != null && (mode == MODE_PROCEDURAL || mode == MODE_CUBE_BLEND || mode == MODE_PANORAMA_BLEND
-			|| clouds != OFF || sunEnabled || moonEnabled || starsMode != 0 || atmosphereMode != 0);
+			|| clouds != OFF || sunEnabled || moonEnabled || starsMode != 0 || atmosphereMode != 0 || volumeMode != 0);
 		var cloudBits:Int = clouds == LOW ? 1 : clouds == HIGH ? 2 : 0;
 		variant = mode | (cloudBits << 3) | (sunEnabled ? 32 : 0) | (moonEnabled ? 64 : 0)
-			| (starsMode << 7) | (atmosphereMode << 9);
+			| (starsMode << 7) | (atmosphereMode << 9) | (volumeMode << 11);
 		statsMode = switch (mode) {
 			case MODE_PROCEDURAL: "procedural";
 			case MODE_CUBE: "cube";
@@ -257,6 +343,29 @@ class SkyFrame3D {
 			default: "gradient";
 		};
 		textureReads = mode == MODE_CUBE_BLEND || mode == MODE_PANORAMA_BLEND ? 2 : mode == MODE_CUBE || mode == MODE_PANORAMA ? 1 : 0;
+	}
+
+	/** P3 不可用或失败时回退到同配置的非体积路径，并恢复 P1 解析云请求。 */
+	public function dropVolume(reason:String):Void {
+		if (volumeMode == 0 && volumeStats == "off") return;
+		volumeMode = 0;
+		volumeSteps = 0;
+		volumeReads = 0;
+		volumeCloudShadow = false;
+		volumeCloudShadowStrength = 0;
+		volumeStats = "off";
+		clouds = fallbackClouds;
+		var cloudBits:Int = clouds == LOW ? 1 : clouds == HIGH ? 2 : 0;
+		variant = (variant & ~((3 << 11) | (3 << 3))) | (cloudBits << 3);
+		extended = mode == MODE_PROCEDURAL || mode == MODE_CUBE_BLEND || mode == MODE_PANORAMA_BLEND
+			|| clouds != OFF || sunEnabled || moonEnabled || starsMode != 0 || atmosphereMode != 0;
+		appendWarning(reason);
+	}
+
+	private function appendWarning(reason:String):Void {
+		if (reason == null) return;
+		if (warning == null) warning = reason;
+		else if (warning.indexOf(reason) < 0) warning = warning + "；" + reason;
 	}
 
 	private function setDirection(x:Float, y:Float, z:Float, sun:Bool):Bool {
@@ -276,6 +385,12 @@ class SkyFrame3D {
 			moonZ = z;
 		}
 		return true;
+	}
+
+	private static inline function wrapUnit(value:Float):Float {
+		if (!Math.isFinite(value)) return 0;
+		var wrapped:Float = value - Math.floor(value);
+		return wrapped < 0 ? wrapped + 1 : wrapped;
 	}
 
 	private static inline function safeRange(value:Float, min:Float, max:Float, fallback:Float):Float {

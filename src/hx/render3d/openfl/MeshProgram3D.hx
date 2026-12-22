@@ -138,7 +138,7 @@ class MeshProgram3D {
 	private var _depth:Bool;
 	private var _lit:Bool;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false) {
 		_gl = gl;
 		_textured = textured;
 		_depth = pass == 3;
@@ -151,6 +151,7 @@ class MeshProgram3D {
 		if (pass == 2) prefix += "#define SHADOW\n";
 		if (local) prefix += "#define LOCAL_LIGHTS\n";
 		if (maps) prefix += "#define SURFACE_MAPS\n";
+		if (cloudShadow && _lit) prefix += "#define CLOUD_SHADOW\n";
 		try {
 			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
 			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
@@ -170,7 +171,7 @@ class MeshProgram3D {
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
-			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps);
+			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit);
 			if (multi) {
 				_color = uniform("uTint[0]");
 				_samplers = [for (i in 0...SkinBatch3D.MAX_SLOTS) uniform("uTex" + i)];

@@ -15,6 +15,9 @@ class FrameLighting3D {
 	public var lightVP(default, null):Matrix3D = new Matrix3D();
 	public var lightValues(default, null):Float32Array = new Float32Array(16);
 	public var inverseVP(default, null):Float32Array = new Float32Array(16);
+	/** P3 云影每帧打包参数；关闭时不使用也不上传。 */
+	public var cloudShadowA:Float32Array = new Float32Array(4);
+	public var cloudShadowB:Float32Array = new Float32Array(4);
 	private var _scratch:Matrix3D = new Matrix3D();
 
 	public function new() {}

@@ -1,6 +1,7 @@
 package hx.render3d.openfl;
 
 import hx.light.Environment3D;
+import hx.material3d.Texture3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLProgram;
 import lime.graphics.opengl.GLShader;
@@ -12,11 +13,41 @@ class SkyProgram3D {
 		attribute vec2 aPos;
 		#ifdef GL_ES
 		varying mediump vec2 vUV;
+		#ifdef VOLUME
+		varying mediump vec3 vRay;
+		varying mediump vec3 vOriginOffset;
+		#endif
 		#else
 		varying vec2 vUV;
+		#ifdef VOLUME
+		varying vec3 vRay;
+		varying vec3 vOriginOffset;
+		#endif
+		#endif
+		#ifdef VOLUME
+		uniform mat4 uInverse;
+		#ifdef GL_ES
+		#ifdef GL_FRAGMENT_PRECISION_HIGH
+		uniform highp vec3 uCameraPos;
+		#else
+		uniform mediump vec3 uCameraPos;
+		#endif
+		#else
+		uniform vec3 uCameraPos;
+		#endif
+		uniform float uVolumeOrtho;
 		#endif
 		void main() {
 			vUV = aPos * 0.5 + 0.5;
+			#ifdef VOLUME
+			vec4 nearP = uInverse * vec4(aPos, -1.0, 1.0);
+			vec4 farP = uInverse * vec4(aPos, 0.0, 1.0);
+			vec3 nearPos = nearP.xyz / nearP.w;
+			vOriginOffset = nearPos - uCameraPos;
+			vec3 rayDir = farP.xyz / farP.w - nearPos;
+			if (uVolumeOrtho > 0.5) rayDir = normalize(rayDir);
+			vRay = rayDir;
+			#endif
 			gl_Position = vec4(aPos,1.0,1.0);
 		}";
 	private static inline var FRAGMENT:String = "
@@ -30,7 +61,27 @@ class SkyProgram3D {
 		#else
 		varying vec2 vUV;
 		#endif
+		#ifndef VOLUME
 		uniform mat4 uInverse;
+		#endif
+		#ifdef VOLUME
+		#ifdef GL_ES
+		varying mediump vec3 vRay;
+		varying mediump vec3 vOriginOffset;
+		#ifdef GL_FRAGMENT_PRECISION_HIGH
+		uniform highp vec3 uCameraPos;
+		#else
+		uniform mediump vec3 uCameraPos;
+		#endif
+		#else
+		varying vec3 vRay;
+		varying vec3 vOriginOffset;
+		uniform vec3 uCameraPos;
+		#endif
+		uniform vec4 uVolumeA;
+		uniform vec4 uVolumeB;
+		uniform sampler2D uVolumeNoise;
+		#endif
 		uniform vec4 uSkySettings;
 		#ifdef BASE_GRADIENT
 		uniform vec3 uZenith;
@@ -199,16 +250,116 @@ class SkyProgram3D {
 			return color;
 		}
 		#endif
+		#ifdef VOLUME
+		#ifdef VOLUME_LOW
+		#define VOLUME_STEPS 4
+		#else
+		#define VOLUME_STEPS 8
+		#endif
+		// P3 有界近似体积云：一次射线穿过水平云层，固定步数积分，无二次步进。
+		void skyVolume(vec3 ray, vec3 rayOrigin, vec3 skyBase, out vec3 scattered, out float transmittance) {
+			scattered = vec3(0.0);
+			transmittance = 1.0;
+			float baseY = uVolumeA.x;
+			float thick = max(uVolumeA.y, 0.001);
+			float topY = baseY + thick;
+			float invScale = uVolumeA.z;
+			float cover = clamp(uVolumeA.w, 0.0, 1.0);
+			float density = clamp(uVolumeB.x, 0.0, 4.0);
+			if (cover <= 0.0 || density <= 0.0) return;
+			float t0 = 0.0;
+			float t1 = 0.0;
+			float oy = rayOrigin.y;
+			float dyBase = baseY - oy;
+			float dyTop = topY - oy;
+			if (ray.y > 0.0005) {
+				if (dyTop <= 0.0) return;
+				if (dyBase > 0.0) {
+					if (dyBase > 900.0 * ray.y) return;
+					t0 = dyBase / ray.y;
+				} else t0 = 0.0;
+				if (dyTop > 900.0 * ray.y) t1 = 900.0;
+				else t1 = dyTop / ray.y;
+			} else if (ray.y < -0.0005) {
+				float down = -ray.y;
+				if (dyBase >= 0.0) return;
+				if (dyTop > 0.0) t0 = 0.0;
+				else {
+					float fromTop = -dyTop;
+					if (fromTop > 900.0 * down) return;
+					t0 = fromTop / down;
+				}
+				float toBase = -dyBase;
+				if (toBase > 900.0 * down) t1 = 900.0;
+				else t1 = toBase / down;
+			} else {
+				if (oy > baseY && oy < topY) {
+					t0 = 0.0;
+					t1 = 900.0;
+				} else return;
+			}
+			if (t0 >= 900.0 || t1 <= t0) return;
+			if (t1 > 900.0) t1 = 900.0;
+			float distFade = 1.0 - smoothstep(600.0, 900.0, t0);
+			if (distFade <= 0.001) return;
+			float stepLen = (t1 - t0) / float(VOLUME_STEPS);
+			vec2 wind = fract(uVolumeB.yz);
+			float sunY = clamp(uSolarDir.y, -1.0, 1.0);
+			float day = smoothstep(-0.18, 0.20, sunY);
+			#ifdef SUN
+			vec3 sunTint = uSolarColorGlow.rgb;
+			#else
+			vec3 sunTint = vec3(1.0, 0.93, 0.82);
+			#endif
+			vec3 warm = mix(vec3(1.0, 0.56, 0.32), sunTint, smoothstep(0.0, 0.25, sunY));
+			vec3 ambient = mix(skyBase * 0.85 + vec3(0.02, 0.03, 0.06), vec3(0.56, 0.66, 0.82), day * 0.35);
+			vec3 cloudLight = ambient * 0.55 + warm * (0.20 + 0.42 * day);
+			float fwd = pow(max(dot(ray, uSolarDir), 0.0) + 0.00001, 6.0) * 0.16 * day;
+			for (int i = 0; i < VOLUME_STEPS; i++) {
+				float t = t0 + (float(i) + 0.5) * stepLen;
+				vec3 p = rayOrigin + ray * t;
+				float h = clamp((p.y - baseY) / thick, 0.0, 1.0);
+				float profile = smoothstep(0.0, 0.14, h) * (1.0 - smoothstep(0.62, 1.0, h));
+				if (profile <= 0.001) continue;
+				vec2 uv = fract(p.xz * invScale + wind);
+				vec4 n = texture2D(uVolumeNoise, uv);
+				float field = n.r * 0.55 + n.g * 0.25 + n.a * 0.20;
+				float shape = smoothstep(1.0 - cover, 1.0 - cover + 0.28, field);
+				if (shape <= 0.001) continue;
+				float detail = n.r * 0.42 + n.g * 0.36 + n.b * 0.22;
+				float erosion = smoothstep(0.24, 0.78, detail + (h - 0.45) * 0.16);
+				float sigma = density * 0.075 * shape * profile * erosion;
+				if (sigma <= 0.0001) continue;
+				float alpha = 1.0 - exp(-sigma * stepLen);
+				float side = clamp(0.48 + (n.b - 0.5) * 0.55 + h * 0.38 + (n.g - 0.5) * 0.22, 0.0, 1.2);
+				vec3 lit = cloudLight * (0.45 + 0.55 * side) + warm * fwd;
+				scattered += transmittance * alpha * lit;
+				transmittance *= (1.0 - alpha);
+				if (transmittance < 0.03) {
+					transmittance = 0.0;
+					break;
+				}
+			}
+			transmittance = mix(1.0, transmittance, distFade);
+			scattered *= distFade;
+		}
+		#endif
 		float skyDisc(float d, float cosInner, float cosOuter) {
 			float edge = max(cosInner - cosOuter, 0.0001);
 			float t = clamp((d - cosOuter) / edge, 0.0, 1.0);
 			return t * t * (3.0 - 2.0 * t);
 		}
 		void main() {
+			#ifdef VOLUME
+			float rayScale = max(abs(vRay.x), max(abs(vRay.y), abs(vRay.z)));
+			vec3 ray = normalize(vRay / max(rayScale, 0.000001));
+			vec3 rayOrigin = uCameraPos + vOriginOffset;
+			#else
 			vec2 xy = vUV * 2.0 - 1.0;
 			vec4 a = uInverse * vec4(xy, -1.0, 1.0);
 			vec4 b = uInverse * vec4(xy, 0.0, 1.0);
 			vec3 ray = normalize(b.xyz / b.w - a.xyz / a.w);
+			#endif
 			vec3 rayRot = ray;
 			#ifdef ROTATE_RAY
 			rayRot.xz = mat2(uRotationOffset.x, uRotationOffset.y, -uRotationOffset.y, uRotationOffset.x) * rayRot.xz;
@@ -240,6 +391,9 @@ class SkyProgram3D {
 			#ifdef BLEND
 			color = mix(color, texture2D(uImage1, skyUV).rgb, uBlend);
 			#endif
+			#endif
+			#ifdef VOLUME
+			vec3 volumeSky = color;
 			#endif
 			float sunDot = 0.0;
 			float sunDisc = 0.0;
@@ -321,6 +475,12 @@ class SkyProgram3D {
 				#endif
 			}
 			#endif
+			#ifdef VOLUME
+			vec3 volumeScatter;
+			float volumeTransmittance;
+			skyVolume(ray, rayOrigin, volumeSky, volumeScatter, volumeTransmittance);
+			color = color * volumeTransmittance + volumeScatter;
+			#endif
 			gl_FragColor = vec4(color * uSkySettings.rgb * uSkySettings.w, 1.0);
 		}";
 
@@ -333,6 +493,7 @@ class SkyProgram3D {
 	public var hasSolar(default, null):Bool;
 	public var starsMode(default, null):Int;
 	public var atmosphereMode(default, null):Int;
+	public var volumeMode(default, null):Int;
 	private var _gl:WebGLRenderContext;
 	private var _rotateRay:Bool = false;
 	private var _inverse:GLUniformLocation;
@@ -353,6 +514,11 @@ class SkyProgram3D {
 	private var _rotationOffset:GLUniformLocation;
 	private var _cloud:GLUniformLocation;
 	private var _stars:GLUniformLocation;
+	private var _cameraPos:GLUniformLocation;
+	private var _volumeOrtho:GLUniformLocation;
+	private var _volumeA:GLUniformLocation;
+	private var _volumeB:GLUniformLocation;
+	private var _volumeNoise:GLUniformLocation;
 
 	public function new(gl:WebGLRenderContext, variant:Int) {
 		_gl = gl;
@@ -362,12 +528,14 @@ class SkyProgram3D {
 		hasMoon = ((variant >> 6) & 1) != 0;
 		starsMode = (variant >> 7) & 3;
 		atmosphereMode = (variant >> 9) & 3;
-		// P2 变体位只对程序化天空生效，非程序化组合防御性归零，避免编译无效的 P2 着色器。
+		volumeMode = (variant >> 11) & 3;
+		// P2/P3 变体位只对程序化天空生效，非程序化组合防御性归零，避免编译无效着色器。
 		if (base != SkyFrame3D.MODE_PROCEDURAL) {
 			starsMode = 0;
 			atmosphereMode = 0;
+			volumeMode = 0;
 		}
-		hasSolar = hasSun || atmosphereMode != 0 || starsMode != 0;
+		hasSolar = hasSun || atmosphereMode != 0 || starsMode != 0 || volumeMode != 0;
 		blendMode = base == SkyFrame3D.MODE_CUBE_BLEND || base == SkyFrame3D.MODE_PANORAMA_BLEND;
 		_rotateRay = base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND
 			|| base == SkyFrame3D.MODE_PANORAMA || base == SkyFrame3D.MODE_PANORAMA_BLEND
@@ -389,13 +557,14 @@ class SkyProgram3D {
 		else if (starsMode == 2) defines += "#define STARS\n";
 		if (atmosphereMode == 1) defines += "#define ATMOS\n#define ATMOS_LOW\n";
 		else if (atmosphereMode == 2) defines += "#define ATMOS\n";
-		if (starsMode != 0 || atmosphereMode != 0) defines += "#define P2_SKY\n";
+		if (starsMode != 0 || atmosphereMode != 0 || volumeMode != 0) defines += "#define P2_SKY\n";
 		if (_rotateRay) defines += "#define ROTATE_RAY\n";
+		var volumeDefines:String = volumeMode == 1 ? "#define VOLUME\n#define VOLUME_LOW\n" : volumeMode == 2 ? "#define VOLUME\n#define VOLUME_HIGH\n" : "";
 		program = gl.createProgram();
 		if (program == null) throw "扩展天空着色程序创建失败";
 		try {
-			attach(gl.VERTEX_SHADER, VERTEX);
-			attach(gl.FRAGMENT_SHADER, defines + FRAGMENT);
+			attach(gl.VERTEX_SHADER, volumeDefines + VERTEX);
+			attach(gl.FRAGMENT_SHADER, volumeDefines + defines + FRAGMENT);
 			gl.bindAttribLocation(program, 0, "aPos");
 			gl.linkProgram(program);
 			var linked:Dynamic = gl.getProgramParameter(program, gl.LINK_STATUS);
@@ -431,7 +600,15 @@ class SkyProgram3D {
 			if (_rotateRay) _rotationOffset = uniform("uRotationOffset");
 			if (cloudMode != 0) _cloud = uniform("uCloud");
 			if (starsMode != 0) _stars = uniform("uStars");
+			if (volumeMode != 0) {
+				_cameraPos = uniform("uCameraPos");
+				_volumeOrtho = uniform("uVolumeOrtho");
+				_volumeA = uniform("uVolumeA");
+				_volumeB = uniform("uVolumeB");
+				_volumeNoise = uniform("uVolumeNoise");
+			}
 			gl.useProgram(program);
+			if (volumeMode != 0) gl.uniform1i(_volumeNoise, 0);
 			if (base == SkyFrame3D.MODE_CUBE || base == SkyFrame3D.MODE_CUBE_BLEND) {
 				gl.uniform1i(_cube0, 0);
 				if (blendMode) gl.uniform1i(_cube1, 1);
@@ -476,7 +653,7 @@ class SkyProgram3D {
 	private static inline function green(color:Int):Float return ((color >> 8) & 255) / 255;
 	private static inline function blue(color:Int):Float return (color & 255) / 255;
 
-	public function apply(env:Environment3D, light:FrameLighting3D, plan:SkyFrame3D, textures:TextureCache3D, frame:Int):Void {
+	public function apply(env:Environment3D, light:FrameLighting3D, plan:SkyFrame3D, textures:TextureCache3D, frame:Int, noise:Texture3D = null):Void {
 		_gl.uniformMatrix4fv(_inverse, false, light.inverseVP);
 		var exposure:Float = env.skyExposure;
 		if (!Math.isFinite(exposure) || exposure < 0) exposure = 0;
@@ -532,6 +709,14 @@ class SkyProgram3D {
 		}
 		if (cloudMode != 0) _gl.uniform3f(_cloud, plan.cloudScale, plan.cloudCoverage, plan.cloudSoftness);
 		if (starsMode != 0) _gl.uniform4f(_stars, plan.starIntensity, plan.starDensity, plan.starPhase, plan.starTwinkle);
+		if (volumeMode != 0) {
+			if (noise == null) throw "体积云缺少共享噪声纹理";
+			textures.bind(noise, frame, 0);
+			_gl.uniform3f(_cameraPos, light.params[28], light.params[29], light.params[30]);
+			_gl.uniform1f(_volumeOrtho, light.params[3] > 0.5 ? 1.0 : 0.0);
+			_gl.uniform4f(_volumeA, plan.volumeBaseHeight, plan.volumeThickness, 1.0 / Math.max(plan.volumeWorldScale, 0.001), plan.volumeCoverage);
+			_gl.uniform4f(_volumeB, plan.volumeDensity, plan.volumeOffsetX, plan.volumeOffsetY, 0);
+		}
 	}
 
 	public function dispose():Void {

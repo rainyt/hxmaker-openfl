@@ -8,6 +8,7 @@ import hx.display3d.Camera3D;
 import hx.display3d.Mesh3D;
 import hx.display3d.Scene3D;
 import hx.geom.Matrix3D;
+import hx.geom.Vector3D;
 import hx.light.Environment3D;
 import hx.geometry3d.Geometry3D;
 import hx.material3d.Material3D;
@@ -72,6 +73,14 @@ class DirectRenderer3D {
 	private var _bloomCalls:Int;
 	private var _skyError:String;
 	private var _bloomError:String;
+	private var _volumeNoise:Texture3D;
+	private var _volumeNoiseUploaded:Bool = false;
+	private var _volumeNoiseFailed:Bool = false;
+	/** 设备会话内缓存云影路径失败；器件重建后由新渲染器重新探测。 */
+	private var _cloudShadowFailed:Bool = false;
+	private var _cloudShadowFailure:String;
+	private var _meshCloudShadowBit:Int = 0;
+	private var _cloudShadowDraws:Int = 0;
 	private var _cached:Bool;
 	private var _warning:String;
 	private static inline var BASE:Int = 0;
@@ -189,6 +198,40 @@ class DirectRenderer3D {
 		_skyErrorTex1 = null;
 	}
 
+	private function addSkyWarning(reason:String):Void {
+		if (reason == null) return;
+		if (_skyWarning == null) _skyWarning = reason;
+		else if (_skyWarning.indexOf(reason) < 0) _skyWarning = _skyWarning + "；" + reason;
+	}
+
+	/** 主方向光是否可能产生云影：强度/颜色有效且太阳方向高于地平线，避免只检查天空太阳。 */
+	private function mainSunReady():Bool {
+		var env:Environment3D = _environment;
+		if (env == null || env.sun == null) return false;
+		var sun:hx.light.DirectionalLight3D = env.sun;
+		if (!(sun.intensity > 0 && Math.isFinite(sun.intensity)) || sun.color == 0) return false;
+		var d:Vector3D = sun.direction;
+		if (d == null) return false;
+		if (!(Math.isFinite(d.x) && Math.isFinite(d.y) && Math.isFinite(d.z))) return false;
+		var len:Float = Math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		if (!(len > 0.000001 && Math.isFinite(len))) return false;
+		return (-d.y / len) > 0.02;
+	}
+
+	/** 队列中是否存在受光材质接收物（只按帧检查一次，不参与逐物件变体选择）。 */
+	private function hasLitReceivers():Bool {
+		for (mesh in _queue.opaque) if (mesh.material != null && mesh.material.lit) return true;
+		for (mesh in _queue.transparent) if (mesh.material != null && mesh.material.lit) return true;
+		return false;
+	}
+
+	private function cacheCloudShadowFailure(reason:String):Void {
+		if (_cloudShadowFailed) return;
+		_cloudShadowFailed = true;
+		_cloudShadowFailure = reason;
+		_meshCloudShadowBit = 0;
+	}
+
 	public function render(scene:Scene3D, camera:Camera3D, clockwise:Bool):Void {
 		var width:Int = _bridge.width;
 		var height:Int = _bridge.height;
@@ -238,7 +281,9 @@ class DirectRenderer3D {
 		_qualityAllowBloom = allowBloom;
 		_qualityMaxShadow = maxShadow;
 		_skyWarning = null;
-		if (_environment != null && _environment.skyEnabled) _skyPlan.resolve(_environment, _effectiveTier);
+		_meshCloudShadowBit = 0;
+		_cloudShadowDraws = 0;
+		if (_environment != null && _environment.skyEnabled) _skyPlan.resolve(_environment, _effectiveTier, _caps.maxTextureSize, _slots);
 		else _skyPlan.clear();
 		if (_skyError != null) {
 			if (_environment == null || !_environment.skyEnabled || _skyErrorVariant != _skyPlan.variant || _skyErrorMode != _skyPlan.mode
@@ -248,6 +293,17 @@ class DirectRenderer3D {
 		if (_environment == null || !_environment.skyEnabled) {
 			clearSkyError();
 			if (_screen != null) _screen.clearSkyFailure();
+		}
+		if (_skyPlan.volumeMode == 0 || _skyError != null) {
+			// GPU 贴图由 TextureCache 按驻留预算回收；CPU 像素在同一渲染器内只生成一次并复用。
+			_volumeNoiseUploaded = false;
+			if (_skyPlan.volumeMode == 0) _volumeNoiseFailed = false;
+		} else if (_volumeNoise == null && !_volumeNoiseFailed) {
+			try {
+				_volumeNoise = VolumeNoise3D.create();
+			} catch (_:Dynamic) {
+				_volumeNoiseFailed = true;
+			}
 		}
 		_shadowCalls = _skyCalls = _bloomCalls = _particleCalls = 0;
 		if (scene.particles == null) {
@@ -371,11 +427,13 @@ class DirectRenderer3D {
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls);
+		var cloudShadowActual:Bool = _skyCalls > 0 && _skyPlan.volumeMode != 0 && _cloudShadowDraws > 0;
 		if (_skyCalls > 0 && _skyPlan.statsMode != null)
 			scene.stats.recordSky(_skyPlan.statsMode, _skyPlan.blend, _skyPlan.clouds, _skyPlan.textureReads,
-				_skyPlan.sunEnabled, _skyPlan.moonEnabled, _skyPlan.starsStats, _skyPlan.atmosphereStats, _skyWarning);
+				_skyPlan.sunEnabled, _skyPlan.moonEnabled, _skyPlan.starsStats, _skyPlan.atmosphereStats, _skyWarning,
+				_skyPlan.volumeStats, _skyPlan.volumeSteps, _skyPlan.volumeReads, cloudShadowActual, cloudShadowActual ? 1 : 0);
 		else
-			scene.stats.recordSky(null, 0, OFF, 0, false, false, null, null, _skyError ?? _skyWarning);
+			scene.stats.recordSky(null, 0, OFF, 0, false, false, null, null, _skyError ?? _skyWarning, "off", 0, 0, false, 0);
 		var effectiveShadowSize:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
 		var effectiveLocal:Int = _withNormals && lit && !_lightDisabled ? _effectiveLocalLights : 0;
 		#if hxmaker_3d_profile
@@ -445,20 +503,96 @@ class DirectRenderer3D {
 			_gpuTimer.begin(_profile);
 			#end
 			_bridge.begin();
+			var cloudShadowEligible:Bool = false;
+			if (_screen != null && _withNormals && _environment != null && _environment.skyEnabled && _skyError == null && _skyPlan.volumeMode != 0) {
+				var preflight:String = null;
+				if (_volumeNoise == null) {
+					preflight = _screen.failVolume(_skyPlan, "体积云噪声纹理不可用，已回退解析天空");
+					if (preflight != null) addSkyWarning(preflight);
+				} else {
+					preflight = _screen.prepareSky(_skyPlan);
+					if (preflight != null) addSkyWarning(preflight);
+					if (_skyPlan.volumeMode != 0) {
+						if (_skyPlan.volumeCloudShadow) {
+							var shadowCandidate:Bool = false;
+							if (!_cloudShadowFailed && _skyPlan.sunY > 0.02) {
+								var hasReceivers:Bool = _withNormals && hasLitReceivers();
+								var mainReady:Bool = mainSunReady();
+								shadowCandidate = hasReceivers && mainReady;
+							}
+							var shadowBound:Bool = false;
+							if (shadowCandidate) {
+								try {
+									_textures.bind(_volumeNoise, _frame, 5);
+									_volumeNoiseUploaded = true;
+									shadowBound = true;
+								} catch (error:Dynamic) {
+									var shadowReason:String = "云影纹理绑定失败，已关闭云影：" + Std.string(error);
+									cacheCloudShadowFailure(shadowReason);
+									addSkyWarning(shadowReason);
+									try {
+										_textures.bind(_volumeNoise, _frame, 0);
+										_volumeNoiseUploaded = true;
+									} catch (error2:Dynamic) {
+										preflight = _screen.failVolume(_skyPlan, "体积云纹理上传失败，已回退解析天空：" + Std.string(error2));
+										if (preflight != null) addSkyWarning(preflight);
+									}
+								}
+							} else if (!_volumeNoiseUploaded) {
+								try {
+									_textures.bind(_volumeNoise, _frame, 0);
+									_volumeNoiseUploaded = true;
+								} catch (error:Dynamic) {
+									preflight = _screen.failVolume(_skyPlan, "体积云纹理上传失败，已回退解析天空：" + Std.string(error));
+									if (preflight != null) addSkyWarning(preflight);
+								}
+							}
+							if (_skyPlan.volumeMode != 0 && shadowCandidate && shadowBound && !_cloudShadowFailed) {
+								cloudShadowEligible = true;
+								var a:Float32Array = _lighting.cloudShadowA;
+								var b:Float32Array = _lighting.cloudShadowB;
+								a[0] = _skyPlan.volumeBaseHeight;
+								a[1] = _skyPlan.volumeThickness;
+								a[2] = 1.0 / Math.max(_skyPlan.volumeWorldScale, 0.001);
+								a[3] = _skyPlan.volumeCoverage;
+								b[0] = _skyPlan.volumeDensity;
+								b[1] = _skyPlan.volumeOffsetX;
+								b[2] = _skyPlan.volumeOffsetY;
+								b[3] = _skyPlan.volumeCloudShadowStrength;
+							}
+							if (_cloudShadowFailed && _skyWarning == null) _skyWarning = _cloudShadowFailure;
+							else if (_cloudShadowFailed) addSkyWarning(_cloudShadowFailure);
+						} else if (!_volumeNoiseUploaded) {
+							try {
+								_textures.bind(_volumeNoise, _frame, 0);
+								_volumeNoiseUploaded = true;
+							} catch (error:Dynamic) {
+								preflight = _screen.failVolume(_skyPlan, "体积云纹理上传失败，已回退解析天空：" + Std.string(error));
+								if (preflight != null) addSkyWarning(preflight);
+							}
+						}
+					}
+				}
+			}
+			_meshCloudShadowBit = cloudShadowEligible ? 1024 : 0;
 			#if hxmaker_3d_profile
 			_profile.stateMs = RenderProfile3D.now() - mark;
 			mark = RenderProfile3D.now();
 			#end
 			_pass = _withNormals ? LIT : BASE;
+			var shadowMask:Int = _meshCloudShadowBit;
 			if (_shadow != null && _queue.casters.length > 0 && _queue.opaque.length + _queue.transparent.length > 0) {
 				try {
 					if (_shadow.prepare(_queue.casters, _lighting, _shadowResolution, _bridge, _textures)) {
 						_pass = DEPTH;
+						_meshCloudShadowBit = 0;
 						drawOpaque(mode, _queue.casters);
+						_meshCloudShadowBit = shadowMask;
 					} else _cached = true;
 					_shadow.finish(_bridge, _textures);
 					_pass = SHADOWED;
 				} catch (reason:Dynamic) {
+					_meshCloudShadowBit = shadowMask;
 					_bridge.mainTarget();
 					_shadow.dispose();
 					_shadow = null;
@@ -480,8 +614,8 @@ class DirectRenderer3D {
 			#end
 			if (_withNormals && _environment.skyEnabled && _skyError == null) {
 				try {
-					var fallback:String = _screen.sky(_environment, _lighting, _frame, _skyPlan);
-					_skyWarning = fallback != null ? fallback : _skyPlan.warning;
+					var fallback:String = _screen.sky(_environment, _lighting, _frame, _skyPlan, _volumeNoise);
+					addSkyWarning(fallback != null ? fallback : _skyPlan.warning);
 					_skyCalls = 1;
 				} catch (error:Dynamic) {
 					_bridge.sky(false);
@@ -507,6 +641,7 @@ class DirectRenderer3D {
 				_current = null;
 				_bound = null;
 			}
+			if (_meshCloudShadowBit != 0 && (_skyPlan.volumeMode == 0 || _cloudShadowFailed)) _meshCloudShadowBit = 0;
 			#if hxmaker_3d_profile
 			if (_skyCalls != 0) _profile.effectsMs = RenderProfile3D.now() - mark;
 			mark = RenderProfile3D.now();
@@ -612,16 +747,36 @@ class DirectRenderer3D {
 		var local:Bool = lit && _effectiveLocalLights > 0;
 		var textured:Bool = (mesh.material.texture != null || maps) && geometry.uvs != null && (!depth || mesh.material.alphaCutoff >= 0);
 		var multi:Bool = batch != null && batch.sections.length > 0;
+		// 云影变体掩码按帧预计算：直接并入 variant；深度 pass 显式清零，主通道不再按物件重判。
 		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
 		var instanced:Bool = mesh.instances != null && _hardware;
 		if (instanced) variant += 128;
-		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0);
+		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit;
 		var program:MeshProgram3D = _programs[variant];
 		if (program == null) {
+			var creationError:Dynamic = null;
 			try {
-				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced);
+				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced, _meshCloudShadowBit != 0);
 				_programs[variant] = program;
 			} catch (error:Dynamic) {
+				if (_meshCloudShadowBit != 0) {
+					var shadowReason:String = "云影着色器不可用，已关闭云影：" + Std.string(error);
+					cacheCloudShadowFailure(shadowReason);
+					addSkyWarning(shadowReason);
+					variant -= 1024;
+					program = _programs[variant];
+					if (program == null) {
+						try {
+							program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced, false);
+							_programs[variant] = program;
+						} catch (error2:Dynamic) {
+							creationError = error2;
+						}
+					}
+				} else creationError = error;
+			}
+			if (program == null) {
+				var error:Dynamic = creationError;
 				if (instanced) {
 					trace("[hxmaker] 硬件实例着色器不可用，改为逐实例提交：" + error);
 					_hardware = false;
@@ -638,6 +793,7 @@ class DirectRenderer3D {
 				if (lit && !gpu) {
 					_lightDisabled = true;
 					_pass = BASE;
+					_meshCloudShadowBit = 0;
 					trace("[hxmaker] 光照程序不可用：" + error);
 					drawMesh(mesh, batch, first, length);
 					return;
@@ -768,6 +924,8 @@ class DirectRenderer3D {
 			_shadowCalls += calls;
 			return;
 		}
+		// 三种主通道路径均已成功提交；云影只记录是否提交过一次，深度与回退路径掩码为 0。
+		if (_meshCloudShadowBit != 0) _cloudShadowDraws = 1;
 		if (buffer.elements != null) _indexedCalls += calls;
 		_calls += calls;
 		_triangles += Std.int(count / 3) * copies;
@@ -888,6 +1046,13 @@ class DirectRenderer3D {
 	public function dispose():Void {
 		clearSkyError();
 		if (_screen != null) _screen.clearSkyFailure();
+		_volumeNoise = null;
+		_volumeNoiseUploaded = false;
+		_volumeNoiseFailed = false;
+		_cloudShadowFailed = false;
+		_cloudShadowFailure = null;
+		_meshCloudShadowBit = 0;
+		_cloudShadowDraws = 0;
 		if (!GlCompat3D.isContextLost(_gl)) {
 			#if hxmaker_3d_profile
 			if (_gpuTimer != null) _gpuTimer.dispose();

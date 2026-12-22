@@ -21,6 +21,10 @@ class SurfaceUniforms3D {
 	private var _mr:GLUniformLocation;
 	private var _ao:GLUniformLocation;
 	private var _glow:GLUniformLocation;
+	private var _cloudShadowA:GLUniformLocation;
+	private var _cloudShadowB:GLUniformLocation;
+	private var _cloudNoise:GLUniformLocation;
+	private var _cloudShadow:Bool;
 	private var _hasShadow:Bool;
 	private var _hasLocal:Bool;
 	private var _maps:Bool;
@@ -28,9 +32,10 @@ class SurfaceUniforms3D {
 	private var _surfaces:Float32Array;
 	private var _colors:Float32Array;
 
-	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool) {
+	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool, cloudShadow:Bool = false) {
 		_gl = gl;
 		_hasShadow = shadow;
+		_cloudShadow = cloudShadow;
 		_hasLocal = local;
 		_maps = maps;
 		_world = uniform("uWorld");
@@ -50,6 +55,11 @@ class SurfaceUniforms3D {
 			_ao = uniform("uAO");
 			_glow = uniform("uGlow");
 		}
+		if (cloudShadow) {
+			_cloudShadowA = uniform("uCloudShadowA");
+			_cloudShadowB = uniform("uCloudShadowB");
+			_cloudNoise = uniform("uCloudNoise");
+		}
 	}
 
 	public function bind(light:FrameLighting3D, frame:Int):Void {
@@ -60,6 +70,11 @@ class SurfaceUniforms3D {
 		if (_hasShadow) {
 			_gl.uniform1i(_shadow, 4);
 			_gl.uniformMatrix4fv(_lightVP, false, light.lightValues);
+		}
+		if (_cloudShadow) {
+			_gl.uniform1i(_cloudNoise, 5);
+			_gl.uniform4fv(_cloudShadowA, light.cloudShadowA);
+			_gl.uniform4fv(_cloudShadowB, light.cloudShadowB);
 		}
 	}
 

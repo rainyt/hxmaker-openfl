@@ -131,6 +131,11 @@ class SurfaceShader3D {
 		VARYING vec4 vSurface;
 		VARYING vec3 vEmission;
 		uniform vec4 uEnv[8];
+		#ifdef CLOUD_SHADOW
+		uniform sampler2D uCloudNoise;
+		uniform vec4 uCloudShadowA;
+		uniform vec4 uCloudShadowB;
+		#endif
 		#ifdef LOCAL_LIGHTS
 		uniform vec4 uLocal[9];
 		#endif
@@ -151,6 +156,35 @@ class SurfaceShader3D {
 		uniform vec4 uMap;
 		#endif
 		#endif
+		#endif
+		#ifdef CLOUD_SHADOW
+		float cloudShadowVisibility() {
+			vec3 sunDir = uEnv[1].xyz;
+			if (sunDir.y <= 0.02) return 1.0;
+			float thick = max(uCloudShadowA.y, 0.001);
+			float topY = uCloudShadowA.x + thick;
+			float targetY = uCloudShadowA.x + thick * 0.45;
+			float aboveFade = 1.0 - smoothstep(targetY, topY, vWorld.y);
+			if (aboveFade <= 0.001) return 1.0;
+			float sampleY = min(topY, max(targetY, vWorld.y + thick * 0.25));
+			float sunStep = max(sunDir.y, 0.02);
+			float dy = sampleY - vWorld.y;
+			if (dy <= 0.0 || dy > 1800.0 * sunStep) return 1.0;
+			float proj = dy / sunStep;
+			float farFade = 1.0 - smoothstep(1100.0, 1800.0, proj);
+			if (farFade <= 0.001) return 1.0;
+			vec3 p = vWorld + sunDir * proj;
+			vec2 wind = fract(uCloudShadowB.yz);
+			vec2 uv = fract(p.xz * uCloudShadowA.z + wind);
+			vec4 n = texture2D(uCloudNoise, uv);
+			float field = n.r * 0.55 + n.g * 0.25 + n.a * 0.20;
+			float cover = clamp(uCloudShadowA.w, 0.0, 1.0);
+			float mask = smoothstep(1.0 - cover, 1.0 - cover + 0.28, field);
+			float density = clamp(uCloudShadowB.x, 0.0, 4.0);
+			float strength = clamp(uCloudShadowB.w, 0.0, 1.0);
+			float fade = smoothstep(0.02, 0.12, sunDir.y);
+			return 1.0 - clamp(mask * density * strength * fade * farFade * aboveFade * 0.85, 0.0, 0.80);
+		}
 		#endif
 		#ifdef SHADOW
 		VARYING vec3 vShadow;
@@ -232,6 +266,9 @@ class SurfaceShader3D {
 			vec3 sun = uEnv[2].rgb;
 			#ifdef SHADOW
 			sun *= visibility(max(dot(n,uEnv[1].xyz),0.0));
+			#endif
+			#ifdef CLOUD_SHADOW
+			sun *= cloudShadowVisibility();
 			#endif
 			c += brdf(n,v,uEnv[1].xyz,diffuse,f0,rough)*sun;
 			#ifdef LOCAL_LIGHTS
