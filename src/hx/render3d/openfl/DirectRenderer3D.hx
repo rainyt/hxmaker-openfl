@@ -18,6 +18,10 @@ import hx.render3d.DeviceCapabilities3D;
 import hx.render3d.GpuTimerState3D;
 import hx.render3d.QualityTier3D;
 import hx.render3d.SceneQuality3D;
+import hx.light.CloudQuality3D;
+import hx.light.Sky3D;
+import hx.material3d.CubeTexture3D;
+import hx.material3d.Texture3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import hx.animation3d.SkinBinding3D;
@@ -45,6 +49,15 @@ class DirectRenderer3D {
 	private var _qualityMaxShadow:Int = 0;
 	private var _effectiveLocalLights:Int = 0;
 	private var _shadowResolution:Int = 0;
+	private var _skyPlan:SkyFrame3D = new SkyFrame3D();
+	private var _skyWarning:String;
+	private var _skyErrorVariant:Int = -1;
+	private var _skyErrorMode:Int = -1;
+	private var _skyErrorSky:Sky3D;
+	private var _skyErrorCube0:CubeTexture3D;
+	private var _skyErrorCube1:CubeTexture3D;
+	private var _skyErrorTex0:Texture3D;
+	private var _skyErrorTex1:Texture3D;
 	private var _textures:TextureCache3D;
 	private var _programs:Map<Int, MeshProgram3D> = [];
 	private var _lighting:FrameLighting3D;
@@ -162,6 +175,20 @@ class DirectRenderer3D {
 		return value;
 	}
 
+	/** 清除天空错误状态及其对场景、天空对象与纹理的强引用。 */
+	private function clearSkyError():Void {
+		if (_skyError == null && _skyErrorVariant == -1 && _skyErrorMode == -1 && _skyErrorSky == null
+			&& _skyErrorCube0 == null && _skyErrorCube1 == null && _skyErrorTex0 == null && _skyErrorTex1 == null) return;
+		_skyError = null;
+		_skyErrorVariant = -1;
+		_skyErrorMode = -1;
+		_skyErrorSky = null;
+		_skyErrorCube0 = null;
+		_skyErrorCube1 = null;
+		_skyErrorTex0 = null;
+		_skyErrorTex1 = null;
+	}
+
 	public function render(scene:Scene3D, camera:Camera3D, clockwise:Bool):Void {
 		var width:Int = _bridge.width;
 		var height:Int = _bridge.height;
@@ -210,6 +237,18 @@ class DirectRenderer3D {
 		_qualityAllowShadows = allowShadows;
 		_qualityAllowBloom = allowBloom;
 		_qualityMaxShadow = maxShadow;
+		_skyWarning = null;
+		if (_environment != null && _environment.skyEnabled) _skyPlan.resolve(_environment, _effectiveTier);
+		else _skyPlan.clear();
+		if (_skyError != null) {
+			if (_environment == null || !_environment.skyEnabled || _skyErrorVariant != _skyPlan.variant || _skyErrorMode != _skyPlan.mode
+				|| _skyErrorSky != _environment.sky || _skyErrorCube0 != _skyPlan.cube0 || _skyErrorCube1 != _skyPlan.cube1
+				|| _skyErrorTex0 != _skyPlan.tex0 || _skyErrorTex1 != _skyPlan.tex1) clearSkyError();
+		}
+		if (_environment == null || !_environment.skyEnabled) {
+			clearSkyError();
+			if (_screen != null) _screen.clearSkyFailure();
+		}
 		_shadowCalls = _skyCalls = _bloomCalls = _particleCalls = 0;
 		if (scene.particles == null) {
 			_particleError = null;
@@ -279,7 +318,10 @@ class DirectRenderer3D {
 		_profile.spatialRefits = _queue.spatialRefits;
 		#end
 		if (_shadow != null && _queue.casters.length == 0 && _shadow.map != null) _shadow.dispose();
-		if (!lit || !_environment.skyEnabled) _skyError = null;
+		if (!lit || _environment == null || !_environment.skyEnabled) {
+			clearSkyError();
+			if (_screen != null) _screen.clearSkyFailure();
+		}
 		var bloomEffect:Bool = lit && _qualityAllowBloom && _environment.bloomStrength > 0;
 		if (!bloomEffect) {
 			_bloomError = null;
@@ -328,7 +370,12 @@ class DirectRenderer3D {
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culledCount, _queue.transparent.length, _textures.count, _gpuDraws,
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
-		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _bloomError ?? _particleError, _particleCalls);
+		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls);
+		if (_skyCalls > 0 && _skyPlan.statsMode != null)
+			scene.stats.recordSky(_skyPlan.statsMode, _skyPlan.blend, _skyPlan.clouds, _skyPlan.textureReads,
+				_skyPlan.sunEnabled, _skyPlan.moonEnabled, _skyWarning);
+		else
+			scene.stats.recordSky(null, 0, OFF, 0, false, false, _skyError ?? _skyWarning);
 		var effectiveShadowSize:Int = _shadow == null || _shadow.map == null ? 0 : _shadow.map.width;
 		var effectiveLocal:Int = _withNormals && lit && !_lightDisabled ? _effectiveLocalLights : 0;
 		#if hxmaker_3d_profile
@@ -433,11 +480,29 @@ class DirectRenderer3D {
 			#end
 			if (_withNormals && _environment.skyEnabled && _skyError == null) {
 				try {
-					_screen.sky(_environment, _lighting, _frame);
+					var fallback:String = _screen.sky(_environment, _lighting, _frame, _skyPlan);
+					_skyWarning = fallback != null ? fallback : _skyPlan.warning;
 					_skyCalls = 1;
 				} catch (error:Dynamic) {
 					_bridge.sky(false);
+					var failedVariant:Int = _skyPlan.variant;
+					var failedMode:Int = _skyPlan.mode;
+					var failedCube0:CubeTexture3D = _skyPlan.cube0;
+					var failedCube1:CubeTexture3D = _skyPlan.cube1;
+					var failedTex0:Texture3D = _skyPlan.tex0;
+					var failedTex1:Texture3D = _skyPlan.tex1;
+					var failedSky:Sky3D = _environment.sky;
+					if (_screen != null) _screen.clearSkyFailure();
+					clearSkyError();
 					_skyError = "天空已停用：" + Std.string(error);
+					_skyErrorVariant = failedVariant;
+					_skyErrorMode = failedMode;
+					_skyErrorSky = failedSky;
+					_skyErrorCube0 = failedCube0;
+					_skyErrorCube1 = failedCube1;
+					_skyErrorTex0 = failedTex0;
+					_skyErrorTex1 = failedTex1;
+					_skyWarning = null;
 				}
 				_current = null;
 				_bound = null;
@@ -821,6 +886,8 @@ class DirectRenderer3D {
 	}
 
 	public function dispose():Void {
+		clearSkyError();
+		if (_screen != null) _screen.clearSkyFailure();
 		if (!GlCompat3D.isContextLost(_gl)) {
 			#if hxmaker_3d_profile
 			if (_gpuTimer != null) _gpuTimer.dispose();

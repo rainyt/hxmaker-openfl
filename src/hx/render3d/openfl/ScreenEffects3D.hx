@@ -1,6 +1,9 @@
 package hx.render3d.openfl;
 
+import hx.light.CloudQuality3D;
 import hx.light.Environment3D;
+import hx.material3d.CubeTexture3D;
+import hx.material3d.Texture3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLBuffer;
 import lime.graphics.opengl.GLProgram;
@@ -81,6 +84,15 @@ class ScreenEffects3D {
 	private var _textures:TextureCache3D;
 	private var _quad:GLBuffer;
 	private var _programs:Array<ScreenProgram3D> = [null,null,null,null,null];
+	private var _skyPrograms:Map<Int, SkyProgram3D> = new Map();
+	private var _skyFailures:Map<Int, String> = new Map();
+	private var _skyDrawFailure:Bool = false;
+	private var _skyDrawVariant:Int = -1;
+	private var _skyDrawCube0:CubeTexture3D;
+	private var _skyDrawCube1:CubeTexture3D;
+	private var _skyDrawTex0:Texture3D;
+	private var _skyDrawTex1:Texture3D;
+	private var _skyDrawReason:String;
 	private var _copy:EffectTarget3D;
 	private var _a:EffectTarget3D;
 	private var _b:EffectTarget3D;
@@ -95,13 +107,8 @@ class ScreenEffects3D {
 		_limit = maxTextureSize;
 	}
 
-	private function use(index:Int, fragment:String):ScreenProgram3D {
+	private function bindQuad():Void {
 		var gl:WebGLRenderContext = _gl;
-		var pass:ScreenProgram3D = _programs[index];
-		if (pass == null) {
-			pass = new ScreenProgram3D(gl, VERTEX, (index == 4 ? "#define CUBEMAP\n" : index == 1 ? "#define PANORAMA\n" : "") + HEADER + fragment);
-			_programs[index] = pass;
-		}
 		if (_quad == null) {
 			var data:Float32Array = new Float32Array(6);
 			data[0] = -1; data[1] = -1; data[2] = 3; data[3] = -1; data[4] = -1; data[5] = 3;
@@ -112,25 +119,141 @@ class ScreenEffects3D {
 		} else gl.bindBuffer(gl.ARRAY_BUFFER, _quad);
 		_bridge.layout(1);
 		gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+	}
+
+	private function use(index:Int, fragment:String):ScreenProgram3D {
+		var gl:WebGLRenderContext = _gl;
+		var pass:ScreenProgram3D = _programs[index];
+		if (pass == null) {
+			pass = new ScreenProgram3D(gl, VERTEX, (index == 4 ? "#define CUBEMAP\n" : index == 1 ? "#define PANORAMA\n" : "") + HEADER + fragment);
+			_programs[index] = pass;
+		}
+		bindQuad();
 		gl.useProgram(pass.program);
 		return pass;
 	}
 
-	public function sky(env:Environment3D, light:FrameLighting3D, frame:Int):Void {
-		var pass:ScreenProgram3D = use(env.skyCube != null ? 4 : env.skyTexture == null ? 0 : 1, SKY);
+	/** 释放扩展绘制失败缓存中的强引用，用于关闭天空、切换资源或成功恢复后。 */
+	public function clearSkyFailure():Void {
+		if (!_skyDrawFailure && _skyDrawCube0 == null && _skyDrawCube1 == null && _skyDrawTex0 == null && _skyDrawTex1 == null && _skyDrawReason == null) return;
+		_skyDrawFailure = false;
+		_skyDrawVariant = -1;
+		_skyDrawCube0 = null;
+		_skyDrawCube1 = null;
+		_skyDrawTex0 = null;
+		_skyDrawTex1 = null;
+		_skyDrawReason = null;
+	}
+
+	/** 原轻量天空路径，按解析结果选择采样对象，覆盖权重端点、相同纹理和全景/六面两类。 */
+	private function drawBasicSky(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D):Void {
+		var cubeMode:Bool = plan.mode == SkyFrame3D.MODE_CUBE || plan.mode == SkyFrame3D.MODE_CUBE_BLEND;
+		var panoramaMode:Bool = plan.mode == SkyFrame3D.MODE_PANORAMA || plan.mode == SkyFrame3D.MODE_PANORAMA_BLEND;
+		var pass:ScreenProgram3D = use(cubeMode ? 4 : panoramaMode ? 1 : 0, SKY);
 		var angle:Float = env.skyRotationY * Math.PI / 180;
 		_gl.uniform4f(pass.settings, Math.cos(angle), Math.sin(angle), Math.max(0, env.skyExposure), 0);
 		pass.color(pass.tint, env.skyTint);
 		_gl.uniformMatrix4fv(pass.inverse, false, light.inverseVP);
-		if (env.skyCube != null) _textures.bindCube(env.skyCube, frame);
-		else if (env.skyTexture != null) _textures.bind(env.skyTexture, frame);
-		else {
+		if (cubeMode) {
+			if (plan.cube0 == null) throw "天空缺少六面纹理";
+			_textures.bindCube(plan.cube0, frame, 0);
+		} else if (panoramaMode) {
+			if (plan.tex0 == null) throw "天空缺少全景纹理";
+			_textures.bind(plan.tex0, frame, 0);
+		} else {
 			pass.color(pass.sky, env.skyColor);
 			pass.color(pass.horizon, env.horizonColor);
 		}
 		_bridge.sky(true);
 		_gl.drawArrays(_gl.TRIANGLES, 0, 3);
 		_bridge.sky(false);
+	}
+
+	/** 仅在扩展路径真正失败时回退到解析后的单层基础天空。 */
+	private function fallbackBasicSky(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D):Void {
+		var cubeMode:Bool = plan.mode == SkyFrame3D.MODE_CUBE || plan.mode == SkyFrame3D.MODE_CUBE_BLEND;
+		var panoramaMode:Bool = plan.mode == SkyFrame3D.MODE_PANORAMA || plan.mode == SkyFrame3D.MODE_PANORAMA_BLEND;
+		plan.extended = false;
+		plan.blend = 0;
+		plan.cube1 = null;
+		plan.tex1 = null;
+		plan.clouds = OFF;
+		plan.sunEnabled = plan.moonEnabled = false;
+		if (cubeMode && plan.cube0 != null) {
+			plan.mode = SkyFrame3D.MODE_CUBE;
+			plan.tex0 = null;
+			plan.statsMode = "cube";
+			plan.textureReads = 1;
+		} else if (panoramaMode && plan.tex0 != null) {
+			plan.mode = SkyFrame3D.MODE_PANORAMA;
+			plan.cube0 = null;
+			plan.statsMode = "panorama";
+			plan.textureReads = 1;
+		} else {
+			plan.mode = SkyFrame3D.MODE_GRADIENT;
+			plan.cube0 = null;
+			plan.tex0 = null;
+			plan.statsMode = "gradient";
+			plan.textureReads = 0;
+		}
+		drawBasicSky(env, light, frame, plan);
+	}
+
+	/** 扩展天空只增加一次全屏三角形提交；失败时回退基础天空并缓存原因，避免逐帧重试编译。 */
+	public function sky(env:Environment3D, light:FrameLighting3D, frame:Int, plan:SkyFrame3D):String {
+		if (!plan.extended) {
+			clearSkyFailure();
+			drawBasicSky(env, light, frame, plan);
+			return null;
+		}
+		var reason:String = _skyFailures.get(plan.variant);
+		if (reason != null) {
+			clearSkyFailure();
+			fallbackBasicSky(env, light, frame, plan);
+			return reason;
+		}
+		if (_skyDrawFailure) {
+			if (_skyDrawVariant == plan.variant && _skyDrawCube0 == plan.cube0 && _skyDrawCube1 == plan.cube1
+				&& _skyDrawTex0 == plan.tex0 && _skyDrawTex1 == plan.tex1) {
+				fallbackBasicSky(env, light, frame, plan);
+				return _skyDrawReason;
+			}
+			clearSkyFailure();
+		}
+		var program:SkyProgram3D = _skyPrograms.get(plan.variant);
+		if (program == null) {
+			try {
+				program = new SkyProgram3D(_gl, plan.variant);
+				_skyPrograms.set(plan.variant, program);
+			} catch (error:Dynamic) {
+				reason = "扩展天空着色器不可用，已回退基础天空：" + Std.string(error);
+				_skyFailures.set(plan.variant, reason);
+				fallbackBasicSky(env, light, frame, plan);
+				return reason;
+			}
+		}
+		try {
+			bindQuad();
+			_gl.useProgram(program.program);
+			program.apply(env, light, plan, _textures, frame);
+			_bridge.sky(true);
+			_gl.drawArrays(_gl.TRIANGLES, 0, 3);
+			_bridge.sky(false);
+			clearSkyFailure();
+			return null;
+		} catch (error:Dynamic) {
+			_bridge.sky(false);
+			reason = "扩展天空绘制失败，已回退基础天空：" + Std.string(error);
+			_skyDrawFailure = true;
+			_skyDrawVariant = plan.variant;
+			_skyDrawCube0 = plan.cube0;
+			_skyDrawCube1 = plan.cube1;
+			_skyDrawTex0 = plan.tex0;
+			_skyDrawTex1 = plan.tex1;
+			_skyDrawReason = reason;
+			fallbackBasicSky(env, light, frame, plan);
+			return reason;
+		}
 	}
 
 	public function bloom(env:Environment3D):Void {
@@ -177,5 +300,9 @@ class ScreenEffects3D {
 		releaseBloom();
 		if (_quad != null) _gl.deleteBuffer(_quad);
 		for (pass in _programs) if (pass != null) _gl.deleteProgram(pass.program);
+		for (program in _skyPrograms) if (program != null) program.dispose();
+		_skyPrograms.clear();
+		_skyFailures.clear();
+		clearSkyFailure();
 	}
 }

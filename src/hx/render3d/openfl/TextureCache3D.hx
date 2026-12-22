@@ -13,16 +13,17 @@ class TextureCache3D {
 	private var _entries:ObjectMap<{}, TextureEntry3D> = new ObjectMap();
 	private var _resident:Array<TextureEntry3D> = [];
 	private var _previous:Array<GLTexture> = [];
+	private var _bound:Array<Texture3D> = [];
+	private var _previousCube:Array<GLTexture> = [];
+	private var _boundCube:Array<CubeTexture3D> = [];
 	private var _active:Int;
 	private var _captured:Int = 0;
 	private var _slots:Array<Int> = [];
 	private var _mask:Int = 0;
-	private var _bound:Array<Texture3D> = [];
+	private var _cubeMask:Int = 0;
 	private var _maxSize:Int;
 	private var _maxCube:Int;
 	private var _canStore:Bool = false;
-	private var _cubeCaptured:Bool = false;
-	private var _previousCube:GLTexture;
 	#if hxmaker_3d_profile
 	public var residentBytes(default, null):Float = 0;
 	public var uploadBytes:Float = 0;
@@ -93,11 +94,18 @@ class TextureCache3D {
 			if (texture.width > _maxSize || texture.height > _maxSize) throw "模型贴图超过设备尺寸上限";
 			var handle:GLTexture = _gl.createTexture();
 			if (handle == null) throw "无法创建三维贴图";
+			try {
+				_gl.bindTexture(_gl.TEXTURE_2D, handle);
+				upload(texture);
+			} catch (error:Dynamic) {
+				_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
+				_bound[slot] = null;
+				_gl.deleteTexture(handle);
+				throw error;
+			}
 			entry = {source: texture, handle: handle, lastFrame: frame, keepFrame: -1, createdFrame: frame, byteSize: storage(texture)};
 			_entries.set(texture, entry);
 			_resident.push(entry);
-			_gl.bindTexture(_gl.TEXTURE_2D, handle);
-			upload(texture);
 			#if hxmaker_3d_profile
 			residentBytes += entry.byteSize;
 			uploadBytes += texture.width * 4.0 * texture.height;
@@ -109,21 +117,25 @@ class TextureCache3D {
 		_bound[slot] = texture;
 	}
 
-	/** 天空只使用槽 0。2D 和立方体绑定互相独立，回调结束时分别恢复。 */
-	public function bindCube(cube:CubeTexture3D, frame:Int):Void {
+	/** 天空槽位可独立混合；同一槽位的二维与立方体绑定独立保存并在回调结束时分别恢复。 */
+	public function bindCube(cube:CubeTexture3D, frame:Int, slot:Int = 0):Void {
+		if (cube == null) return;
 		if (cube.size > _maxCube) throw "天空盒超过设备立方体纹理尺寸上限";
-		activate(0);
-		if (!_cubeCaptured) {
+		var bit:Int = 1 << slot;
+		if ((_cubeMask & bit) != 0 && _boundCube[slot] == cube) return;
+		activate(slot);
+		if ((_cubeMask & bit) == 0) {
 			#if hxmaker_3d_profile
 			stateQueries++;
 			#end
-			_previousCube = _gl.getParameter(_gl.TEXTURE_BINDING_CUBE_MAP);
-			_cubeCaptured = true;
+			_previousCube[slot] = _gl.getParameter(_gl.TEXTURE_BINDING_CUBE_MAP);
+			_cubeMask |= bit;
 		}
 		var entry:TextureEntry3D = _entries.get(cube);
 		if (entry != null) {
 			_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, entry.handle);
 			entry.lastFrame = frame;
+			_boundCube[slot] = cube;
 			return;
 		}
 		var handle:GLTexture = _gl.createTexture();
@@ -132,12 +144,15 @@ class TextureCache3D {
 			_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, handle);
 			upload(cube.getFace(0), cube);
 		} catch (error:Dynamic) {
+			_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, _previousCube[slot]);
+			_boundCube[slot] = null;
 			_gl.deleteTexture(handle);
 			throw error;
 		}
 		entry = {source:cube, handle:handle, lastFrame:frame, keepFrame:-1, createdFrame:frame, byteSize:cube.byteSize};
 		_entries.set(cube, entry);
 		_resident.push(entry);
+		_boundCube[slot] = cube;
 		#if hxmaker_3d_profile
 		residentBytes += cube.byteSize;
 		uploadBytes += cube.size * 24.0 * cube.size;
@@ -196,16 +211,22 @@ class TextureCache3D {
 		while (_captured > 0) {
 			var slot:Int = _slots[--_captured];
 			_gl.activeTexture(_gl.TEXTURE0 + slot);
-			if (slot == 0 && _cubeCaptured) {
-				_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, _previousCube);
-				_previousCube = null;
-				_cubeCaptured = false;
+			var bit:Int = 1 << slot;
+			if ((_cubeMask & bit) != 0) {
+				_gl.bindTexture(_gl.TEXTURE_CUBE_MAP, _previousCube[slot]);
+				_previousCube[slot] = null;
+				_cubeMask &= ~bit;
+				_boundCube[slot] = null;
 			}
-			_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
-			_bound[slot] = null;
-			_previous[slot] = null;
+			if ((_mask & bit) != 0) {
+				_gl.bindTexture(_gl.TEXTURE_2D, _previous[slot]);
+				_previous[slot] = null;
+				_mask &= ~bit;
+				_bound[slot] = null;
+			}
 		}
 		_mask = 0;
+		_cubeMask = 0;
 		_gl.activeTexture(_active);
 	}
 
