@@ -2,6 +2,8 @@ package hx.render3d.openfl;
 
 import hx.material3d.Material3D;
 import hx.material3d.Texture3D;
+import hx.light.EnvironmentIBL3D;
+import hx.light.ReflectionProbe3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLUniformLocation;
 import lime.utils.Float32Array;
@@ -25,6 +27,17 @@ class SurfaceUniforms3D {
 	private var _cloudShadowB:GLUniformLocation;
 	private var _cloudNoise:GLUniformLocation;
 	private var _cloudShadow:Bool;
+	private var _normal:Bool;
+	private var _ibl:Bool;
+	private var _iblFrame:Int = -1;
+	private var _iblProbeId:Int = -1;
+	private var _normalMap:GLUniformLocation;
+	private var _normalScale:GLUniformLocation;
+	private var _iblMap:GLUniformLocation;
+	private var _iblA:GLUniformLocation;
+	private var _iblB:GLUniformLocation;
+	private var _probeA:GLUniformLocation;
+	private var _probeB:GLUniformLocation;
 	private var _hasShadow:Bool;
 	private var _hasLocal:Bool;
 	private var _maps:Bool;
@@ -32,12 +45,14 @@ class SurfaceUniforms3D {
 	private var _surfaces:Float32Array;
 	private var _colors:Float32Array;
 
-	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool, cloudShadow:Bool = false) {
+	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false) {
 		_gl = gl;
 		_hasShadow = shadow;
 		_cloudShadow = cloudShadow;
 		_hasLocal = local;
 		_maps = maps;
+		_normal = normal;
+		_ibl = ibl;
 		_world = uniform("uWorld");
 		_env = uniform("uEnv[0]");
 		_surface = uniform(multi ? "uSurface[0]" : "uSurface");
@@ -60,6 +75,17 @@ class SurfaceUniforms3D {
 			_cloudShadowB = uniform("uCloudShadowB");
 			_cloudNoise = uniform("uCloudNoise");
 		}
+		if (normal) {
+			_normalMap = uniform("uNormalMap");
+			_normalScale = uniform("uNormalScale");
+		}
+		if (ibl) {
+			_iblMap = uniform("uIblMap");
+			_iblA = uniform("uIblA");
+			_iblB = uniform("uIblB");
+			_probeA = uniform("uProbeA");
+			_probeB = uniform("uProbeB");
+		}
 	}
 
 	public function bind(light:FrameLighting3D, frame:Int):Void {
@@ -76,6 +102,8 @@ class SurfaceUniforms3D {
 			_gl.uniform4fv(_cloudShadowA, light.cloudShadowA);
 			_gl.uniform4fv(_cloudShadowB, light.cloudShadowB);
 		}
+		if (_normal) _gl.uniform1i(_normalMap, 6);
+		if (_ibl) _gl.uniform1i(_iblMap, 7);
 	}
 
 	public function setWorld(world:Array<Float>):Void {
@@ -110,8 +138,8 @@ class SurfaceUniforms3D {
 		var glow:Texture3D = m.emissiveTexture;
 		var base:Texture3D = m.texture;
 		if (base == null) {
-			base = mr != null ? mr : ao != null ? ao : glow;
-			textures.bind(base, frame);
+			base = mr != null ? mr : ao != null ? ao : glow != null ? glow : m.normalTexture;
+			if (base != null) textures.bind(base, frame);
 		}
 		var slot:Int = 0;
 		var mrSlot:Int = 0;
@@ -124,6 +152,33 @@ class SurfaceUniforms3D {
 		_gl.uniform1i(_ao, ao == null || ao == base ? 0 : ao == mr ? mrSlot : slot);
 		if (glow != null && glow != base) textures.bind(glow, frame, ++slot);
 		_gl.uniform1i(_glow, glow == null || glow == base ? 0 : slot);
+		if (_normal && m.normalTexture != null) {
+			var scale:Float = m.normalScale;
+			if (!Math.isFinite(scale)) scale = 1;
+			_gl.uniform1f(_normalScale, Math.max(-4, Math.min(4, scale)));
+		} else if (_normal) _gl.uniform1f(_normalScale, 0);
 		_gl.uniform4f(_mask, m.texture == null ? 0 : 1, mr == null ? 0 : 1, ao == null ? 0 : m.occlusionStrength, glow == null ? 0 : 1);
+	}
+
+	/** 按当前绘制网格绑定的全局 IBL 或局部探针图集与参数，图集固定占用槽 7。 */
+	public function ibl(res:EnvironmentIBL3D, frame:Int, diffuse:Float, specular:Float, rotationY:Float, probe:ReflectionProbe3D):Void {
+		var probeId:Int = probe == null ? 0 : probe.id;
+		if (_iblFrame == frame && _iblProbeId == probeId) return;
+		_iblFrame = frame;
+		_iblProbeId = probeId;
+		if (!(diffuse > 0 && Math.isFinite(diffuse))) diffuse = 0;
+		if (!(specular > 0 && Math.isFinite(specular))) specular = 0;
+		if (!Math.isFinite(rotationY)) rotationY = 0;
+		var radians:Float = rotationY * Math.PI / 180;
+		var cosYaw:Float = Math.cos(radians), sinYaw:Float = Math.sin(radians);
+		_gl.uniform4f(_iblA, diffuse, specular, cosYaw, sinYaw);
+		_gl.uniform4f(_iblB, res.radianceScale, 0.5 / res.bandHeight, 0.5 / res.width, 0);
+		if (probe != null) {
+			_gl.uniform4f(_probeA, probe.center.x, probe.center.y, probe.center.z, Math.max(0.001, Math.min(0.95, probe.edgeBlend)));
+			_gl.uniform4f(_probeB, probe.halfExtents.x, probe.halfExtents.y, probe.halfExtents.z, 1);
+		} else {
+			_gl.uniform4f(_probeA, 0, 0, 0, 0.18);
+			_gl.uniform4f(_probeB, 1, 1, 1, 0);
+		}
 	}
 }

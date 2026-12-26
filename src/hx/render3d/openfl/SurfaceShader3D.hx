@@ -24,6 +24,13 @@ class SurfaceShader3D {
 		uniform mat4 uWorld;
 		VARYING vec3 vWorld;
 		VARYING vec3 vNormal;
+		#ifdef NORMAL_MAP
+		attribute vec4 aTangent;
+		VARYING vec4 vTangent;
+		float transformHandedness(mat3 m) {
+			return dot(m[0], cross(m[1], m[2])) < 0.0 ? -1.0 : 1.0;
+		}
+		#endif
 		VARYING vec4 vColor;
 		VARYING vec4 vSurface;
 		VARYING vec3 vEmission;
@@ -69,6 +76,18 @@ class SurfaceShader3D {
 			vNormal = transformNormal(mat3(uWorld) * mat3(instanceWorld), aNormal);
 			#else
 			vNormal = transformNormal(mat3(uWorld), aNormal);
+			#endif
+			#ifdef NORMAL_MAP
+			#ifdef SKIN_COUNT
+			mat3 tangentMatrix = mat3(uWorld) * mat3(skin);
+			vTangent = vec4(tangentMatrix * aTangent.xyz, aTangent.w * transformHandedness(tangentMatrix));
+			#elif defined(INSTANCED)
+			mat3 tangentMatrix = mat3(uWorld) * mat3(instanceWorld);
+			vTangent = vec4(tangentMatrix * aTangent.xyz, aTangent.w * transformHandedness(tangentMatrix));
+			#else
+			mat3 tangentMatrix = mat3(uWorld);
+			vTangent = vec4(tangentMatrix * aTangent.xyz, aTangent.w * transformHandedness(tangentMatrix));
+			#endif
 			#endif
 			#ifdef SHADOW
 			vShadow = (uLightVP * vec4(vWorld,1.0)).xyz * 0.5 + 0.5;
@@ -130,6 +149,18 @@ class SurfaceShader3D {
 		VARYING vec4 vColor;
 		VARYING vec4 vSurface;
 		VARYING vec3 vEmission;
+		#ifdef NORMAL_MAP
+		VARYING vec4 vTangent;
+		uniform sampler2D uNormalMap;
+		uniform float uNormalScale;
+		#endif
+		#ifdef IBL
+		uniform sampler2D uIblMap;
+		uniform vec4 uIblA;
+		uniform vec4 uIblB;
+		uniform vec4 uProbeA;
+		uniform vec4 uProbeB;
+		#endif
 		uniform vec4 uEnv[8];
 		#ifdef CLOUD_SHADOW
 		uniform sampler2D uCloudNoise;
@@ -220,6 +251,27 @@ class SurfaceShader3D {
 			vec3 f = f0 + (1.0-f0) * pow(1.0-vh,5.0);
 			return ((1.0-f)*diffuse*0.31831 + f*distribution*vis)*nl;
 		}
+
+		#ifdef IBL
+		vec3 iblRotate(vec3 dir) {
+			return vec3(uIblA.z * dir.x - uIblA.w * dir.z, dir.y, uIblA.w * dir.x + uIblA.z * dir.z);
+		}
+		vec3 iblProbeDirection(vec3 dir) {
+			vec3 ro = vWorld - uProbeA.xyz;
+			vec3 ext = max(uProbeB.xyz, vec3(0.001));
+			vec3 rd = vec3(abs(dir.x) < 0.0001 ? (dir.x < 0.0 ? -0.0001 : 0.0001) : dir.x,
+				abs(dir.y) < 0.0001 ? (dir.y < 0.0 ? -0.0001 : 0.0001) : dir.y,
+				abs(dir.z) < 0.0001 ? (dir.z < 0.0 ? -0.0001 : 0.0001) : dir.z);
+			vec3 target = vec3(rd.x > 0.0 ? ext.x : -ext.x, rd.y > 0.0 ? ext.y : -ext.y, rd.z > 0.0 ? ext.z : -ext.z);
+			vec3 t = (target - ro) / rd;
+			float travel = max(min(t.x, min(t.y, t.z)), 0.05);
+			return normalize(ro + dir * travel);
+		}
+		vec2 iblEquirect(vec3 dir) {
+			float u = abs(dir.x) + abs(dir.z) < 0.00001 ? 0.5 : atan(dir.x, dir.z) * 0.15915494 + 0.5;
+			return vec2(mix(uIblB.z, 1.0 - uIblB.z, u), 0.5 - asin(clamp(dir.y, -1.0, 1.0)) * 0.31830989);
+		}
+		#endif
 		void main() {
 			vec3 base = vColor.rgb;
 			float alpha = vColor.a;
@@ -234,9 +286,8 @@ class SurfaceShader3D {
 			else if (vUV.z < 2.5) base *= texture2D(uTex2,vUV.xy).rgb;
 			else base *= texture2D(uTex3,vUV.xy).rgb;
 			#else
-			vec4 texel = texture2D(uTexture,vUV.xy);
 			#ifdef SURFACE_MAPS
-			if (uMap.x < 0.5) texel = vec4(1.0);
+			vec4 texel = uMap.x > 0.5 ? texture2D(uTexture,vUV.xy) : vec4(1.0);
 			if (uMap.y > 0.5) {
 				vec2 mr = texture2D(uMR,vUV.xy).bg;
 				metal *= mr.x; rough *= mr.y;
@@ -246,6 +297,8 @@ class SurfaceShader3D {
 				vec3 glow = texture2D(uGlow,vUV.xy).rgb;
 				emission *= glow*glow;
 			}
+			#else
+			vec4 texel = texture2D(uTexture,vUV.xy);
 			#endif
 			if (texel.a*uAlpha.z < uAlpha.y) discard;
 			base *= texel.rgb;
@@ -253,16 +306,66 @@ class SurfaceShader3D {
 			#endif
 			#endif
 			vec3 albedo = base*base;
-			vec3 n = normalize(vNormal);
+			vec3 ng = normalize(vNormal);
 			vec3 v = normalize(uEnv[0].xyz - vWorld*(1.0-uEnv[0].w));
-			if (dot(n,v) < 0.0) n = -n;
+			if (dot(ng,v) < 0.0) ng = -ng;
+			vec3 n = ng;
+			#ifdef NORMAL_MAP
+			vec3 tangentDir = vTangent.xyz;
+			tangentDir = tangentDir - ng * dot(ng, tangentDir);
+			float tangentLength = length(tangentDir);
+			if (tangentLength > 0.0001) {
+				tangentDir /= tangentLength;
+				vec3 bitangentDir = cross(ng, tangentDir) * vTangent.w;
+				vec3 mapN = texture2D(uNormalMap, vUV.xy).xyz * 2.0 - 1.0;
+				mapN.xy *= uNormalScale;
+				vec3 perturbed = tangentDir * mapN.x + bitangentDir * mapN.y + ng * mapN.z;
+				if (dot(perturbed, perturbed) > 0.000001) n = normalize(perturbed);
+			}
+			#endif
 			rough = clamp(rough,0.08,1.0);
 			metal = clamp(metal,0.0,1.0);
 			vec3 f0 = mix(vec3(0.04),albedo,metal);
 			vec3 diffuse = albedo*(1.0-metal);
 			vec3 ambient = mix(uEnv[4].rgb,uEnv[3].rgb,n.y*0.5+0.5);
 			vec3 reflected = mix(uEnv[4].rgb,uEnv[3].rgb,reflect(-v,n).y*0.5+0.5);
-			vec3 c = (ambient*diffuse + reflected*f0*(1.0-0.6*rough))*occlusion;
+			vec3 ambientLighting = (ambient*diffuse + reflected*f0*(1.0-0.6*rough))*occlusion;
+			#ifdef IBL
+			float iblWeight = 1.0;
+			float probeEnabled = uProbeB.w;
+			if (probeEnabled > 0.5) {
+				vec3 q = abs((vWorld - uProbeA.xyz) / max(uProbeB.xyz, vec3(0.0001)));
+				float edge = max(q.x, max(q.y, q.z));
+				float blend = clamp(uProbeA.w, 0.001, 0.95);
+				iblWeight = 1.0 - smoothstep(1.0 - blend, 1.0, edge);
+			}
+			if (iblWeight > 0.001 && vSurface.w > 0.5) {
+				float inset = max(uIblB.y, 0.0001);
+				vec3 iblDiffuse = vec3(0.0);
+				if (uIblA.x > 0.0001) {
+					vec2 duv = iblEquirect(iblRotate(n));
+					iblDiffuse = texture2D(uIblMap, vec2(duv.x, mix(inset, 1.0 - inset, duv.y) * 0.2)).rgb * (uIblB.x * uIblA.x);
+				}
+				vec3 iblSpecular = vec3(0.0);
+				if (uIblA.y > 0.0001) {
+					vec3 reflectDir = reflect(-v, n);
+					if (probeEnabled > 0.5) reflectDir = iblProbeDirection(reflectDir);
+					vec2 ruv = iblEquirect(iblRotate(reflectDir));
+					float roughPos = clamp((rough - 0.04) / 0.96, 0.0, 1.0) * 3.0;
+					float band0 = floor(roughPos);
+					float band1 = min(band0 + 1.0, 3.0);
+					float bandMix = roughPos - band0;
+					float rv = mix(inset, 1.0 - inset, ruv.y) * 0.2;
+					vec3 spec0 = texture2D(uIblMap, vec2(ruv.x, (1.0 + band0) * 0.2 + rv)).rgb;
+					vec3 spec1 = texture2D(uIblMap, vec2(ruv.x, (1.0 + band1) * 0.2 + rv)).rgb;
+					vec3 Fibl = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - dot(n, v), 0.0, 1.0), 5.0);
+					iblSpecular = mix(spec0, spec1, bandMix) * (uIblB.x * uIblA.y) * Fibl;
+				}
+				vec3 iblTerm = (diffuse * iblDiffuse + iblSpecular) * occlusion;
+				ambientLighting = mix(ambientLighting, iblTerm, iblWeight);
+			}
+			#endif
+			vec3 c = ambientLighting;
 			vec3 sun = uEnv[2].rgb;
 			#ifdef SHADOW
 			sun *= visibility(max(dot(n,uEnv[1].xyz),0.0));

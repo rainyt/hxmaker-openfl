@@ -2,6 +2,8 @@ package hx.render3d.openfl;
 
 import hx.animation3d.Skin3D;
 import hx.material3d.Material3D;
+import hx.light.EnvironmentIBL3D;
+import hx.light.ReflectionProbe3D;
 import hx.render3d.SkinBatch3D;
 import lime.graphics.WebGLRenderContext;
 import lime.graphics.opengl.GLProgram;
@@ -138,7 +140,7 @@ class MeshProgram3D {
 	private var _depth:Bool;
 	private var _lit:Bool;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false) {
 		_gl = gl;
 		_textured = textured;
 		_depth = pass == 3;
@@ -152,18 +154,24 @@ class MeshProgram3D {
 		if (local) prefix += "#define LOCAL_LIGHTS\n";
 		if (maps) prefix += "#define SURFACE_MAPS\n";
 		if (cloudShadow && _lit) prefix += "#define CLOUD_SHADOW\n";
+		if (normal && _lit) prefix += "#define NORMAL_MAP\n";
+		if (ibl && _lit) prefix += "#define IBL\n";
 		try {
 			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
 			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
 			gl.bindAttribLocation(_program, 0, "aVertex");
-			if (textured) gl.bindAttribLocation(_program, 1, "aUV");
+			var nextAttribute:Int = 1;
+			if (textured) gl.bindAttribLocation(_program, nextAttribute++, "aUV");
 			if (joints > 0) {
-				gl.bindAttribLocation(_program, textured ? 2 : 1, "aJoints");
-				gl.bindAttribLocation(_program, textured ? 3 : 2, "aWeights");
+				gl.bindAttribLocation(_program, nextAttribute++, "aJoints");
+				gl.bindAttribLocation(_program, nextAttribute++, "aWeights");
 			}
-			if (_lit) gl.bindAttribLocation(_program, 1 + (textured ? 1 : 0) + (joints > 0 ? 2 : 0), "aNormal");
+			if (_lit) {
+				gl.bindAttribLocation(_program, nextAttribute++, "aNormal");
+				if (normal) gl.bindAttribLocation(_program, nextAttribute++, "aTangent");
+			}
 			if (instanced) {
-				var first:Int = 1 + (textured ? 1 : 0) + (_lit ? 1 : 0);
+				var first:Int = nextAttribute;
 				for (i in 0...3) gl.bindAttribLocation(_program, first + i, "aRow" + i);
 				gl.bindAttribLocation(_program, first + 3, "aInstanceColor");
 			}
@@ -171,7 +179,7 @@ class MeshProgram3D {
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
-			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit);
+			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit, normal && _lit, ibl && _lit);
 			if (multi) {
 				_color = uniform("uTint[0]");
 				_samplers = [for (i in 0...SkinBatch3D.MAX_SLOTS) uniform("uTex" + i)];
@@ -251,6 +259,13 @@ class MeshProgram3D {
 			_tints[offset++] = value.vertexLighting ? 1 : 0;
 		}
 		_gl.uniform4fv(_color, _tints);
+	}
+
+
+	/** 为当前绘制绑定 IBL 图集与漫射/镜面强度、朝向、以及可选局部探针。 */
+	public inline function ibl(res:EnvironmentIBL3D, frame:Int, diffuse:Float, specular:Float, rotationY:Float,
+			probe:ReflectionProbe3D):Void {
+		_lighting.ibl(res, frame, diffuse, specular, rotationY, probe);
 	}
 
 	public function skin(value:Skin3D):Void {

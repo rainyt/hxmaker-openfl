@@ -53,6 +53,7 @@ class ModelFuture extends Future<ModelAsset, String> {
 			requireTexture(mat.baseColorTexture);
 			if (surfaceMaps) {
 				requireTexture(mat.metallicRoughnessTexture);
+				requireTexture(mat.normalTexture);
 				requireTexture(mat.occlusionTexture);
 				requireTexture(mat.emissiveTexture);
 			}
@@ -84,7 +85,7 @@ class ModelFuture extends Future<ModelAsset, String> {
 	private function finish(data:GltfData, textures:Array<Texture3D>):Void {
 		var model:ModelAsset;
 		try {
-			model = new ModelAsset(data, textures);
+			model = new ModelAsset(data, textures, surfaceMaps);
 		} catch (error:Dynamic) {
 			fail(error);
 			return;

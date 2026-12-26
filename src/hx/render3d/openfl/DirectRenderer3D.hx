@@ -21,6 +21,8 @@ import hx.render3d.QualityTier3D;
 import hx.render3d.SceneQuality3D;
 import hx.light.CloudQuality3D;
 import hx.light.Sky3D;
+import hx.light.EnvironmentIBL3D;
+import hx.light.ReflectionProbe3D;
 import hx.material3d.CubeTexture3D;
 import hx.material3d.Texture3D;
 import lime.graphics.WebGLRenderContext;
@@ -81,6 +83,40 @@ class DirectRenderer3D {
 	private var _cloudShadowFailure:String;
 	private var _meshCloudShadowBit:Int = 0;
 	private var _cloudShadowDraws:Int = 0;
+	private var _qualityAllowNormal:Bool = true;
+	private var _qualityMaxNormal:Int = 0;
+	private var _qualityAllowIbl:Bool = true;
+	private var _qualityMaxIbl:Int = 0;
+	private var _normalFailed:Bool = false;
+	private var _normalFailure:String;
+	private var _iblFailed:Bool = false;
+	private var _iblFailure:String;
+	private var _frameNormalNote:String;
+	private var _frameIblNote:String;
+	private var _frameGlobalIbl:EnvironmentIBL3D;
+	private var _frameIblCapable:Bool = false;
+	private var _normalRequested:Int = 0;
+	private var _normalDraws:Int = 0;
+	private var _iblRequested:Bool = false;
+	private var _iblExplicitRequested:Bool = false;
+	private var _iblProbeDraws:Int = 0;
+	private var _iblGlobalDraws:Int = 0;
+	private var _iblStatsWidth:Int = 0;
+	private var _iblStatsHeight:Int = 0;
+	private var _iblStatsBytes:Float = 0;
+	private var _iblStatsSamples:Int = 0;
+	private var _iblFrameAtlases:Array<Texture3D> = [];
+	private var _iblDiffReads:Int = 0;
+	private var _iblSpecReads:Int = 0;
+	private var _probeChoices:Array<ProbeChoice3D> = [];
+	private var _probeCursor:Int = 0;
+	private var _probeCacheScene:Scene3D;
+	private var _probeCacheVersion:Int = -1;
+	private var _probeCacheCount:Int = -1;
+	private var _probeCacheState:Int = 0;
+	private var _activeScene:Scene3D;
+	private var _lastAtlas:Texture3D;
+	private var _tangentKeys:ObjectMap<{}, TangentBufferKey3D> = new ObjectMap();
 	private var _cached:Bool;
 	private var _warning:String;
 	private static inline var BASE:Int = 0;
@@ -225,6 +261,124 @@ class DirectRenderer3D {
 		return false;
 	}
 
+
+	private function noteNormal(reason:String):Void {
+		if (reason == null) return;
+		if (_frameNormalNote == null) _frameNormalNote = reason;
+		else if (_frameNormalNote.indexOf(reason) < 0) _frameNormalNote += "；" + reason;
+	}
+
+	private function noteIbl(reason:String):Void {
+		if (reason == null) return;
+		if (_frameIblNote == null) _frameIblNote = reason;
+		else if (_frameIblNote.indexOf(reason) < 0) _frameIblNote += "；" + reason;
+	}
+
+	private function cacheNormalFailure(reason:String):Void {
+		if (_normalFailed) return;
+		_normalFailed = true;
+		_normalFailure = reason;
+	}
+
+	private function cacheIblFailure(reason:String):Void {
+		if (_iblFailed) return;
+		_iblFailed = true;
+		_iblFailure = reason;
+	}
+
+	private function hasEnabledProbe(scene:Scene3D):Bool {
+		if (scene == null) return false;
+		for (probe in scene.reflectionProbes) if (probe != null && probe.enabled) return true;
+		return false;
+	}
+
+	private function isProbeUsable(probe:ReflectionProbe3D):Bool {
+		if (probe == null || !probe.enabled) return false;
+		var ibl:EnvironmentIBL3D = probe.environment;
+		if (ibl == null || ibl.atlas == null) return false;
+		if (ibl.atlas.width > _caps.maxTextureSize || ibl.atlas.height > _caps.maxTextureSize || ibl.width > _caps.maxTextureSize) return false;
+		if (_qualityMaxIbl > 0 && ibl.width > _qualityMaxIbl) return false;
+		return true;
+	}
+
+	/** 显式材质绑定优先；其余按网格世界位置只命中所处探针，并缓存选择结果避免逐次遍历。 */
+	private function selectProbe(scene:Scene3D, mesh:Mesh3D, material:Material3D, world:Matrix3D):ReflectionProbe3D {
+		var explicit:ReflectionProbe3D = material.reflectionProbe;
+		if (explicit != null) {
+			if (isProbeUsable(explicit)) {
+				var bounds:hx.geom.Bounds3D = mesh.updateBounds(world);
+				if (explicit.contains(bounds.x, bounds.y, bounds.z)) return explicit;
+				return null;
+			}
+			if (explicit.enabled) noteIbl("材质绑定的反射探针未烘焙或超过画质/纹理上限，已回退");
+		}
+		if (scene == null || scene.reflectionProbes.length == 0) return null;
+		// 以提交顺序复用位置缓存，避免长期持有已从场景删除的网格。
+		var wx:Float = world.rawData[12], wy:Float = world.rawData[13], wz:Float = world.rawData[14];
+		if (mesh.instances != null || mesh.sourceCount > 1) {
+			var box:hx.geom.Bounds3D = mesh.updateBounds(world);
+			wx = box.x;
+			wy = box.y;
+			wz = box.z;
+		}
+		var entry:ProbeChoice3D = _probeCursor < _probeChoices.length ? _probeChoices[_probeCursor] : null;
+		if (entry == null) {
+			entry = new ProbeChoice3D();
+			_probeChoices.push(entry);
+		}
+		_probeCursor++;
+		if (entry.x == wx && entry.y == wy && entry.z == wz) return entry.probe;
+		var selected:ReflectionProbe3D = null;
+		var best:Float = 1.0001;
+		for (probe in scene.reflectionProbes) {
+			if (!isProbeUsable(probe)) continue;
+			var qx:Float = Math.abs(wx - probe.center.x) / Math.max(0.001, probe.halfExtents.x);
+			var qy:Float = Math.abs(wy - probe.center.y) / Math.max(0.001, probe.halfExtents.y);
+			var qz:Float = Math.abs(wz - probe.center.z) / Math.max(0.001, probe.halfExtents.z);
+			var q:Float = Math.max(qx, Math.max(qy, qz));
+			if (q <= 1.0 && q < best) {
+				best = q;
+				selected = probe;
+			}
+		}
+		entry.x = wx;
+		entry.y = wy;
+		entry.z = wz;
+		entry.probe = selected;
+		return selected;
+	}
+
+	private function recordIblAtlas(res:EnvironmentIBL3D, diffuse:Float, specular:Float):Void {
+		if (res == null || res.atlas == null) return;
+		if (res.width > _iblStatsWidth) _iblStatsWidth = res.width;
+		if (res.atlas.height > _iblStatsHeight) _iblStatsHeight = res.atlas.height;
+		// 同一帧全局与局部探针可能同时使用不同图集，按纹理对象去重累计预处理字节。
+		if (_lastAtlas != res.atlas && _iblFrameAtlases.indexOf(res.atlas) < 0) {
+			_iblFrameAtlases.push(res.atlas);
+			_iblStatsBytes += res.atlasBytes;
+		}
+		_lastAtlas = res.atlas;
+		if (res.samples > _iblStatsSamples) _iblStatsSamples = res.samples;
+		if (diffuse > 0.0001) _iblDiffReads = 1;
+		if (specular > 0.0001) _iblSpecReads = 2;
+	}
+
+	private function bufferKeyFor(target:{}):{} {
+		var key:TangentBufferKey3D = _tangentKeys.get(target);
+		if (key == null) {
+			key = new TangentBufferKey3D(target);
+			_tangentKeys.set(target, key);
+		}
+		return key;
+	}
+
+	private function retainedBuffer(target:{}):GeometryBuffer3D {
+		var buffer:GeometryBuffer3D = _buffers.get(target);
+		if (buffer != null) return buffer;
+		var key:TangentBufferKey3D = _tangentKeys.get(target);
+		return key == null ? null : _buffers.get(key);
+	}
+
 	private function cacheCloudShadowFailure(reason:String):Void {
 		if (_cloudShadowFailed) return;
 		_cloudShadowFailed = true;
@@ -253,7 +407,21 @@ class DirectRenderer3D {
 		#end
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
 		_environment = scene.environment;
+		_activeScene = scene;
 		_warning = null;
+		_probeCursor = 0;
+		var probeState:Int = scene.probeVersion;
+		for (probe in scene.reflectionProbes) {
+			if (probe != null) probeState = (probeState * 31 + probe.version * 17 + probe.id * 3 + (probe.enabled ? 1 : 0) + (probe.environment == null ? 0 : probe.environment.version * 7)) | 0;
+		}
+		if (_probeCacheScene != scene || _probeCacheVersion != scene.probeVersion || _probeCacheCount != scene.reflectionProbes.length
+			|| _probeCacheState != probeState) {
+			_probeChoices.resize(0);
+			_probeCacheScene = scene;
+			_probeCacheVersion = scene.probeVersion;
+			_probeCacheCount = scene.reflectionProbes.length;
+			_probeCacheState = probeState;
+		}
 		// 每帧只在标量字段中解析一次画质上限，不修改环境、灯光或材质，也不创建临时对象。
 		var quality:SceneQuality3D = scene.quality;
 		var requested:String = quality == null ? "default" : quality.tier;
@@ -262,6 +430,10 @@ class DirectRenderer3D {
 		var allowBloom:Bool = quality == null ? true : quality.allowBloom;
 		var maxShadow:Int = quality == null ? 0 : quality.maxShadowSize;
 		var maxLocal:Int = quality == null ? -1 : quality.maxLocalLights;
+		var allowNormal:Bool = quality == null ? true : quality.allowNormalMaps;
+		var maxNormalSize:Int = quality == null ? 0 : quality.maxNormalTextureSize;
+		var allowIbl:Bool = quality == null ? true : quality.allowIBL;
+		var maxIblSize:Int = quality == null ? 0 : quality.maxIBLSize;
 		if (quality != null && quality.tier == AUTO) {
 			// 自动档先按设备推荐档限制，再叠加调用方在配置对象上的自定义上限。
 			switch (_caps.recommended) {
@@ -269,10 +441,14 @@ class DirectRenderer3D {
 					allowShadows = false;
 					allowBloom = false;
 					maxLocal = 0;
+					allowIbl = false;
+					if (maxNormalSize <= 0 || maxNormalSize > 256) maxNormalSize = 256;
 				case MEDIUM:
 					allowBloom = false;
 					if (maxLocal < 0 || maxLocal > 1) maxLocal = 1;
 					if (maxShadow <= 0 || maxShadow > 512) maxShadow = 512;
+					if (maxNormalSize <= 0 || maxNormalSize > 1024) maxNormalSize = 1024;
+					if (maxIblSize <= 0 || maxIblSize > 128) maxIblSize = 128;
 				default:
 			}
 		}
@@ -280,7 +456,25 @@ class DirectRenderer3D {
 		_qualityAllowShadows = allowShadows;
 		_qualityAllowBloom = allowBloom;
 		_qualityMaxShadow = maxShadow;
+		_qualityAllowNormal = allowNormal;
+		_qualityMaxNormal = maxNormalSize;
+		_qualityAllowIbl = allowIbl;
+		if (_qualityMaxIbl != maxIblSize) _probeChoices.resize(0);
+		_qualityMaxIbl = maxIblSize;
 		_skyWarning = null;
+		_frameNormalNote = null;
+		_frameIblNote = null;
+		_frameGlobalIbl = null;
+		_frameIblCapable = false;
+		_normalRequested = _normalDraws = 0;
+		_iblRequested = false;
+		_iblExplicitRequested = false;
+		_iblProbeDraws = _iblGlobalDraws = 0;
+		_iblStatsWidth = _iblStatsHeight = _iblStatsSamples = 0;
+		_iblStatsBytes = 0;
+		_lastAtlas = null;
+		_iblFrameAtlases.resize(0);
+		_iblDiffReads = _iblSpecReads = 0;
 		_meshCloudShadowBit = 0;
 		_cloudShadowDraws = 0;
 		if (_environment != null && _environment.skyEnabled) _skyPlan.resolve(_environment, _effectiveTier, _caps.maxTextureSize, _slots);
@@ -317,6 +511,7 @@ class DirectRenderer3D {
 			// 切换布局时只保留一种交错格式，未开启光照的场景不增加法线带宽。
 			for (entry in _resident) releaseGeometry(entry);
 			_buffers.clear();
+			_tangentKeys.clear();
 			#if hxmaker_3d_profile
 			_profile.releasedResources += _resident.length;
 			_residentBytes = _indexBytes = 0;
@@ -325,6 +520,29 @@ class DirectRenderer3D {
 			_resident.resize(0);
 			_useIndices = scene.useIndices;
 			_withNormals = lit;
+		}
+		_frameIblCapable = lit && _qualityAllowIbl && _slots >= 8 && !_iblFailed && !_lightDisabled;
+		_iblRequested = _environment != null && ((_environment.ibl != null && _environment.iblEnabled) || hasEnabledProbe(scene));
+		if (_environment != null && _environment.ibl != null && _environment.iblEnabled) {
+			var iblRes:EnvironmentIBL3D = _environment.ibl;
+			if (!_qualityAllowIbl) noteIbl("画质限制已关闭 IBL");
+			else if (_slots < 8) noteIbl("纹理槽不足 8 个，已关闭 IBL");
+			else if (_iblFailed) noteIbl(_iblFailure);
+			else if (iblRes.atlas == null) noteIbl("环境 IBL 尚未烘焙，已回退原半球环境");
+			else if (iblRes.atlas.width > _caps.maxTextureSize || iblRes.atlas.height > _caps.maxTextureSize || iblRes.width > _caps.maxTextureSize)
+				noteIbl("IBL 图集超过设备纹理尺寸上限，已回退原半球环境");
+			else if (_qualityMaxIbl > 0 && iblRes.width > _qualityMaxIbl) noteIbl("IBL 图集超过画质上限，已回退原半球环境");
+			else _frameGlobalIbl = iblRes;
+		}
+		if (scene.reflectionProbes.length > 0 && _environment != null) {
+			if (!_qualityAllowIbl) noteIbl("画质限制已关闭反射探针");
+			else if (_slots < 8) noteIbl("纹理槽不足 8 个，反射探针已关闭");
+			else if (_iblFailed) noteIbl(_iblFailure);
+			else {
+				var anyUsable:Bool = false;
+				for (probe in scene.reflectionProbes) if (isProbeUsable(probe)) { anyUsable = true; break; }
+				if (!anyUsable && hasEnabledProbe(scene)) noteIbl("反射探针尚未烘焙或超过画质/纹理上限，已回退原半球环境");
+			}
 		}
 		_jointLimit = _gpuDisabled ? 0 : Std.int(Math.min(64, Math.max(0, (_vectors - (lit ? 28 : 8)) / 4)));
 		var localLights:Int = 0;
@@ -447,6 +665,11 @@ class DirectRenderer3D {
 		var timerState:GpuTimerState3D = _caps.gpuTimerStateWith(false, false);
 		#end
 		scene.stats.recordQuality(requested, _effectiveTier, effectiveShadowSize > 0, effectiveShadowSize, effectiveLocal, _bloomCalls > 0, timerState);
+		if (_probeChoices.length > _probeCursor) _probeChoices.resize(_probeCursor);
+		var iblMode:String = _iblProbeDraws > 0 && _iblGlobalDraws > 0 ? "mixed" : _iblProbeDraws > 0 ? "probe" : _iblGlobalDraws > 0 ? "global" : "off";
+		scene.stats.recordMaterials(_normalRequested, _normalDraws, _normalDraws > 0 ? 1 : 0, _frameNormalNote, _iblRequested || _iblExplicitRequested, iblMode,
+			_iblProbeDraws, _iblGlobalDraws, _iblStatsWidth, _iblStatsHeight, _iblStatsBytes, _iblStatsSamples,
+			_iblDiffReads, _iblSpecReads, _frameIblNote);
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
@@ -477,10 +700,11 @@ class DirectRenderer3D {
 				if (mat.metallicRoughnessTexture != null) _textures.retain(mat.metallicRoughnessTexture, _frame);
 				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
 				if (mat.emissiveTexture != null) _textures.retain(mat.emissiveTexture, _frame);
+				if (mat.normalTexture != null) _textures.retain(mat.normalTexture, _frame);
 			}
 			var key:{} = mesh.drawGeometry;
 			if (mesh.skinBinding != null && !canSkin(mesh.skinBinding)) key = mesh.skinBinding;
-			var buffer:GeometryBuffer3D = _buffers.get(key);
+			var buffer:GeometryBuffer3D = retainedBuffer(key);
 			if (buffer != null) buffer.keepFrame = _frame;
 			if (mesh.skinBatch != null && mesh.batchIndex == 0 && scene.batchMode != OFF) {
 				var cpu:Bool = !canSkin(mesh.skinBinding);
@@ -493,7 +717,7 @@ class DirectRenderer3D {
 	private function retainBatch(batch:SkinBatch3D, cpu:Bool):Void {
 		var key:{} = batch.layout;
 		if (cpu) key = batch;
-		var buffer:GeometryBuffer3D = _buffers.get(key);
+		var buffer:GeometryBuffer3D = retainedBuffer(key);
 		if (buffer != null) buffer.keepFrame = _frame;
 	}
 
@@ -701,6 +925,9 @@ class DirectRenderer3D {
 		#end
 	}
 
+
+	/** 统计可见队列中请求法线贴图的受光网格，供面板区分请求与实际。 */
+
 	private inline function canSkin(binding:SkinBinding3D):Bool {
 		return binding.skin.gpuEnabled && binding.skin.matrices.length <= _jointLimit;
 	}
@@ -748,44 +975,101 @@ class DirectRenderer3D {
 		var gpu:Bool = binding != null && canSkin(binding);
 		var depth:Bool = _pass == DEPTH;
 		var lit:Bool = _pass == LIT || _pass == SHADOWED;
-		var maps:Bool = lit && mesh.material.hasSurfaceMaps() && geometry.uvs != null;
+		var material:Material3D = mesh.material;
+		var world:Matrix3D = mesh.updateWorld();
+		var partCount:Int = length > 0 ? length : batch == null ? 1 : batch.parts.length;
+		if (lit && material.reflectionProbe != null) {
+			_iblExplicitRequested = true;
+			if (_iblFailed) noteIbl(_iblFailure);
+			else if (!_qualityAllowIbl) noteIbl("画质限制已关闭材质探针");
+			else if (_slots < 8) noteIbl("纹理槽不足，已关闭材质探针");
+		}
+		// 投影沿用主通道的顶点布局和 CPU 蒙皮缓冲，仅主通道上传、采样法线纹理。
+		var tangentStream:Bool = false;
+		if ((lit || depth) && material.lit && material.normalTexture != null && material.normalScale != 0) {
+			var normalTexture:Texture3D = material.normalTexture;
+			if (lit) _normalRequested += partCount;
+			if (geometry.uvs == null) noteNormal("缺少 UV，已使用几何法线");
+			else if (!_qualityAllowNormal) noteNormal("画质限制已关闭法线贴图");
+			else if (_slots < 7) noteNormal("纹理槽不足 7 个，已回退几何法线");
+			else if (mesh.instances != null && _hardware && _caps.maxVertexAttribs < 8) noteNormal("顶点属性不足，实例组使用几何法线");
+			else if (_normalFailed) noteNormal(_normalFailure);
+			else if (normalTexture.width > _caps.maxTextureSize || normalTexture.height > _caps.maxTextureSize)
+				noteNormal("法线贴图超过设备纹理尺寸上限，已回退几何法线");
+			else if (_qualityMaxNormal > 0 && (normalTexture.width > _qualityMaxNormal || normalTexture.height > _qualityMaxNormal))
+				noteNormal("法线贴图超过画质尺寸上限，已回退几何法线");
+			else tangentStream = true;
+		}
+		var normalMap:Bool = lit && tangentStream;
+		if (normalMap) {
+			try {
+				_textures.bind(material.normalTexture, _frame, 6);
+			} catch (error:Dynamic) {
+				cacheNormalFailure("法线贴图上传失败，已使用几何法线。" + Std.string(error));
+				noteNormal(_normalFailure);
+				normalMap = tangentStream = false;
+			}
+		}
+		var maps:Bool = lit && geometry.uvs != null && (material.metallicRoughnessTexture != null || material.occlusionTexture != null
+			|| material.emissiveTexture != null || (normalMap && material.normalTexture != null));
 		var local:Bool = lit && _effectiveLocalLights > 0;
-		var textured:Bool = (mesh.material.texture != null || maps) && geometry.uvs != null && (!depth || mesh.material.alphaCutoff >= 0);
+		var textured:Bool = (material.texture != null || maps) && geometry.uvs != null && (!depth || material.alphaCutoff >= 0);
 		var multi:Bool = batch != null && batch.sections.length > 0;
-		// 云影变体掩码按帧预计算：直接并入 variant；深度 pass 显式清零，主通道不再按物件重判。
-		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
+		var probe:ReflectionProbe3D = null;
+		var globalIbl:EnvironmentIBL3D = _frameGlobalIbl;
+		var useIbl:Bool = false;
+		if (lit && material.lit && _frameIblCapable && !_iblFailed && (globalIbl != null || material.reflectionProbe != null
+			|| (_activeScene != null && _activeScene.reflectionProbes.length > 0))) {
+			if (material.reflectionProbe != null || _activeScene.reflectionProbes.length > 0)
+				probe = selectProbe(_activeScene, mesh, material, world);
+			if (probe != null && (probe.diffuseIntensity <= 0 && probe.specularIntensity <= 0)) probe = null;
+			if (probe != null || globalIbl != null) {
+				var diffuse:Float = probe != null ? probe.diffuseIntensity : (_environment.iblDiffuseIntensity);
+				var specular:Float = probe != null ? probe.specularIntensity : (_environment.iblSpecularIntensity);
+				if ((diffuse > 0.0001 && Math.isFinite(diffuse)) || (specular > 0.0001 && Math.isFinite(specular))) useIbl = true;
+			}
+		}
+		var iblRes:EnvironmentIBL3D = useIbl ? (probe == null ? globalIbl : probe.environment) : null;
+		if (useIbl) {
+			try {
+				_textures.bind(iblRes.atlas, _frame, 7);
+			} catch (error:Dynamic) {
+				cacheIblFailure("IBL 图集上传失败，已回退半球环境。" + Std.string(error));
+				noteIbl(_iblFailure);
+				useIbl = false;
+			}
+		}
 		var instanced:Bool = mesh.instances != null && _hardware;
+		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
 		if (instanced) variant += 128;
-		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit;
+		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit + (normalMap ? 256 : 0) + (useIbl ? 512 : 0);
 		var program:MeshProgram3D = _programs[variant];
 		if (program == null) {
-			var creationError:Dynamic = null;
 			try {
-				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced, _meshCloudShadowBit != 0);
+				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced,
+					_meshCloudShadowBit != 0, normalMap, useIbl);
 				_programs[variant] = program;
 			} catch (error:Dynamic) {
-				if (_meshCloudShadowBit != 0) {
-					var shadowReason:String = "云影着色器不可用，已关闭云影：" + Std.string(error);
-					cacheCloudShadowFailure(shadowReason);
-					addSkyWarning(shadowReason);
-					variant -= 1024;
-					program = _programs[variant];
-					if (program == null) {
-						try {
-							program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced, false);
-							_programs[variant] = program;
-						} catch (error2:Dynamic) {
-							creationError = error2;
-						}
+				// 逐项关闭可选着色路径后重新选择完整变体，避免复用错误的材质/顶点布局或覆盖已有程序。
+				if (normalMap || useIbl || _meshCloudShadowBit != 0) {
+					if (useIbl) {
+						cacheIblFailure("IBL 着色器不可用，已回退半球环境。" + Std.string(error));
+						noteIbl(_iblFailure);
+					} else if (normalMap) {
+						cacheNormalFailure("法线着色器不可用，已回退几何法线。" + Std.string(error));
+						noteNormal(_normalFailure);
+					} else {
+						cacheCloudShadowFailure("云影着色器不可用，已关闭云影。" + Std.string(error));
+						addSkyWarning(_cloudShadowFailure);
 					}
-				} else creationError = error;
-			}
-			if (program == null) {
-				var error:Dynamic = creationError;
+					if (normalMap) _normalRequested -= partCount;
+					drawMesh(mesh, batch, first, length);
+					return;
+				}
 				if (instanced) {
 					trace("[hxmaker] 硬件实例着色器不可用，改为逐实例提交：" + error);
 					_hardware = false;
-					drawMesh(mesh);
+					drawMesh(mesh, batch, first, length);
 					return;
 				}
 				if (depth) throw error;
@@ -813,7 +1097,13 @@ class DirectRenderer3D {
 				return;
 			}
 		}
-		var attributes:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0);
+		var attributes:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0) + (normalMap ? 1 : 0);
+		if (instanced && attributes + 4 > _caps.maxVertexAttribs) {
+			// 法线切线额外占一个顶点属性；超出设备上限时退回逐实例提交，保持旧无切线路径不变。
+			_hardware = false;
+			drawMesh(mesh, batch, first, length);
+			return;
+		}
 		if (_current != program) {
 			#if hxmaker_3d_profile
 			_profile.programBinds++;
@@ -825,19 +1115,19 @@ class DirectRenderer3D {
 			_bridge.layout(attributes, instanced);
 		}
 		var cpu:Bool = binding != null && !gpu;
-		var partCount:Int = length > 0 ? length : batch == null ? 1 : batch.parts.length;
-		var key:{} = geometry;
-		if (batch != null) key = batch.layout;
+		var baseKey:{} = geometry;
+		if (batch != null) baseKey = batch.layout;
 		if (gpu) {
 			program.skin(binding.skin);
 			if (!depth) _gpuDraws += partCount;
 		} else if (binding != null) {
-			key = binding;
-			if (batch != null) key = batch;
+			baseKey = binding;
+			if (batch != null) baseKey = batch;
 			if (!depth) _cpuDraws += partCount;
 		}
+		var key:{} = tangentStream ? bufferKeyFor(baseKey) : baseKey;
 		var buffer:GeometryBuffer3D = _buffers.get(key);
-		if (buffer == null) buffer = upload(key, mesh, batch, cpu, multi);
+		if (buffer == null) buffer = upload(key, mesh, batch, cpu, multi, tangentStream);
 		else if (_bound != buffer) _gl.bindBuffer(_gl.ARRAY_BUFFER, buffer.handle);
 		if (_bound != buffer) {
 			_bound = buffer;
@@ -846,26 +1136,37 @@ class DirectRenderer3D {
 			var stride:Int = buffer.stride * 4;
 			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, stride, 0);
 			if (textured) _gl.vertexAttribPointer(1, multi ? 3 : 2, _gl.FLOAT, false, stride, 16);
-			var weightsEnd:Int = stride - (_withNormals ? 12 : 0);
-			if (lit) _gl.vertexAttribPointer(1 + (textured ? 1 : 0) + (gpu ? 2 : 0), 3, _gl.FLOAT, false, stride, weightsEnd);
+			var tangentBytes:Int = tangentStream ? 16 : 0;
+			var normalOffset:Int = stride - tangentBytes - (_withNormals ? 12 : 0);
+			var weightsStart:Int = normalOffset - (gpu ? 32 : 0);
 			if (gpu) {
-				_gl.vertexAttribPointer(textured ? 2 : 1, 4, _gl.FLOAT, false, stride, weightsEnd - 32);
-				_gl.vertexAttribPointer(textured ? 3 : 2, 4, _gl.FLOAT, false, stride, weightsEnd - 16);
+				var jointAttr:Int = 1 + (textured ? 1 : 0);
+				_gl.vertexAttribPointer(jointAttr, 4, _gl.FLOAT, false, stride, weightsStart);
+				_gl.vertexAttribPointer(jointAttr + 1, 4, _gl.FLOAT, false, stride, weightsStart + 16);
+			}
+			if (lit) {
+				var normalAttr:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0);
+				_gl.vertexAttribPointer(normalAttr, 3, _gl.FLOAT, false, stride, normalOffset);
+				if (normalMap) _gl.vertexAttribPointer(normalAttr + 1, 4, _gl.FLOAT, false, stride, stride - 16);
 			}
 		}
 		if (cpu && buffer.version != binding.skin.version) {
 			var dst:Int = 0;
+			var normalOffset:Int = buffer.stride - (tangentStream ? 4 : 0) - (_withNormals ? 3 : 0);
+			var tangentOffset:Int = buffer.stride - 4;
 			for (part in 0...partCount) {
 				var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 				var vertices:Array<Float> = member.skinBinding.vertices();
 				var normals:Array<Float> = _withNormals ? member.skinBinding.normals() : null;
+				var tangents:Array<Float> = tangentStream ? member.skinBinding.tangents() : null;
 				var n:Int = buffer.expanded ? member.drawGeometry.elementCount : member.drawGeometry.vertexCount;
 				for (i in 0...n) {
 					var id:Int = buffer.expanded ? member.drawGeometry.indexAt(i) : i;
 					var src:Int = id * 4;
 					for (j in 0...3) buffer.dynamicData[dst + j] = vertices[src + j];
+					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst + normalOffset + j] = normals[id * 3 + j];
+					if (tangents != null) for (j in 0...4) buffer.dynamicData[dst + tangentOffset + j] = tangents[id * 4 + j];
 					dst += buffer.stride;
-					if (_withNormals) for (j in 0...3) buffer.dynamicData[dst - 3 + j] = normals[id * 3 + j];
 				}
 			}
 			#if hxmaker_3d_profile
@@ -874,16 +1175,20 @@ class DirectRenderer3D {
 			_gl.bufferSubData(_gl.ARRAY_BUFFER, 0, buffer.dynamicData);
 			buffer.version = binding.skin.version;
 		}
-		var world:Matrix3D = mesh.updateWorld();
 		var projection:Matrix3D = depth ? _lighting.lightVP : _viewProjection;
 		if (multi && !depth) {
 			program.materials(batch.materials);
 			for (slot in 0...batch.materials.length) _textures.bind(batch.materials[slot].texture, _frame, slot);
 			_multiBatches++;
-		} else if (_material != mesh.material) {
-			_material = mesh.material;
-			program.material(_material, _textures, _frame);
-			if (textured && _material.texture != null) _textures.bind(_material.texture, _frame);
+		} else if (_material != material) {
+			_material = material;
+			program.material(material, _textures, _frame);
+			if (textured && material.texture != null) _textures.bind(material.texture, _frame);
+		}
+		if (useIbl) {
+			program.ibl(iblRes, _frame, probe == null ? _environment.iblDiffuseIntensity : probe.diffuseIntensity,
+				probe == null ? _environment.iblSpecularIntensity : probe.specularIntensity,
+				probe == null ? _environment.iblRotationY : probe.rotationY, probe);
 		}
 		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
 		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
@@ -911,7 +1216,7 @@ class DirectRenderer3D {
 				mesh.instances.getTransformAt(id, _instanceWorld);
 				_instanceWorld.append(world);
 				setMatrices(program, _instanceWorld, projection);
-				program.instanceColor(mesh.material, mesh.instances.values, id * 16 + 12);
+				program.instanceColor(material, mesh.instances.values, id * 16 + 12);
 				drawRange(buffer, start, count);
 			}
 			_material = null;
@@ -928,6 +1233,14 @@ class DirectRenderer3D {
 			#end
 			_shadowCalls += calls;
 			return;
+		}
+		if (normalMap) _normalDraws += partCount;
+		if (useIbl && iblRes != null) {
+			if (probe != null) _iblProbeDraws += partCount;
+			else _iblGlobalDraws += partCount;
+			var diffuse:Float = probe != null ? probe.diffuseIntensity : _environment.iblDiffuseIntensity;
+			var specular:Float = probe != null ? probe.specularIntensity : _environment.iblSpecularIntensity;
+			recordIblAtlas(iblRes, diffuse, specular);
 		}
 		// 三种主通道路径均已成功提交；云影只记录是否提交过一次，深度与回退路径掩码为 0。
 		if (_meshCloudShadowBit != 0) _cloudShadowDraws = 1;
@@ -950,9 +1263,9 @@ class DirectRenderer3D {
 	}
 
 	/** 首次上传时按布局直接写入最终交错缓冲，不创建合并后的场景对象或网格副本。 */
-	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool):GeometryBuffer3D {
+	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool, tangent:Bool):GeometryBuffer3D {
 		var geometry:Geometry3D = mesh.drawGeometry;
-		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0);
+		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0) + (tangent ? 4 : 0);
 		var count:Int = batch == null ? geometry.elementCount : batch.layout.elementCount;
 		var unique:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
 		var hasIndices:Bool = batch == null ? geometry.indexed : batch.layout.indexed;
@@ -974,6 +1287,7 @@ class DirectRenderer3D {
 			var weights:Array<Float> = cpu ? null : source.influences;
 			var vertices:Array<Float> = cpu ? member.skinBinding.vertices() : source.getVertexData();
 			var normals:Array<Float> = _withNormals ? (cpu ? member.skinBinding.normals() : source.normals()) : null;
+			var tangents:Array<Float> = tangent ? (cpu ? member.skinBinding.tangents() : source.ensureTangents()) : null;
 			var slot:Int = multi ? batch.layout.slots[part] : 0;
 			if (indexed) {
 				for (j in 0...source.elementCount) {
@@ -994,6 +1308,10 @@ class DirectRenderer3D {
 				}
 				if (weights != null) for (j in 0...8) values[offset++] = weights[i * 8 + j];
 				if (_withNormals) for (j in 0...3) values[offset++] = normals[i * 3 + j];
+				if (tangent) {
+					if (tangents != null) for (j in 0...4) values[offset++] = tangents[i * 4 + j];
+					else for (_ in 0...4) values[offset++] = 0;
+				}
 			}
 		}
 		var handle:GLBuffer = _gl.createBuffer();
@@ -1026,6 +1344,7 @@ class DirectRenderer3D {
 	}
 
 	private inline function releaseGeometry(buffer:GeometryBuffer3D):Void {
+		if (buffer.key is TangentBufferKey3D) _tangentKeys.remove((cast buffer.key:TangentBufferKey3D).target);
 		if (buffer.elements != null) _gl.deleteBuffer(buffer.elements);
 		_gl.deleteBuffer(buffer.handle);
 	}
@@ -1058,6 +1377,16 @@ class DirectRenderer3D {
 		_cloudShadowFailure = null;
 		_meshCloudShadowBit = 0;
 		_cloudShadowDraws = 0;
+		_normalFailed = false;
+		_normalFailure = null;
+		_iblFailed = false;
+		_iblFailure = null;
+		_probeChoices.resize(0);
+		_tangentKeys.clear();
+		_probeCacheScene = null;
+		_probeCacheVersion = -1;
+		_probeCacheCount = -1;
+		_probeCacheState = 0;
 		if (!GlCompat3D.isContextLost(_gl)) {
 			#if hxmaker_3d_profile
 			if (_gpuTimer != null) _gpuTimer.dispose();
@@ -1091,4 +1420,19 @@ private typedef GeometryBuffer3D = {
 	var indexSize:Int;
 	var vertexCount:Int;
 	var expanded:Bool;
+}
+
+private class ProbeChoice3D {
+	public var x:Float = Math.NaN;
+	public var y:Float = 0;
+	public var z:Float = 0;
+	public var probe:ReflectionProbe3D;
+	public function new() {}
+}
+
+private class TangentBufferKey3D {
+	public var target:{};
+	public function new(target:{}) {
+		this.target = target;
+	}
 }
