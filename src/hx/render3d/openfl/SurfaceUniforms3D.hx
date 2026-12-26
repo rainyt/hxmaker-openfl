@@ -38,6 +38,22 @@ class SurfaceUniforms3D {
 	private var _iblB:GLUniformLocation;
 	private var _probeA:GLUniformLocation;
 	private var _probeB:GLUniformLocation;
+	private var _custom:Bool;
+	private var _toon:Bool;
+	private var _rim:Bool;
+	private var _lightmap:Bool;
+	private var _shaderParams:GLUniformLocation;
+	private var _paramValues:Float32Array;
+	private var _toonA:GLUniformLocation;
+	private var _toonB:GLUniformLocation;
+	private var _toonLight:GLUniformLocation;
+	private var _toonShadow:GLUniformLocation;
+	private var _rimA:GLUniformLocation;
+	private var _rimColor:GLUniformLocation;
+	private var _lightmapMap:GLUniformLocation;
+	private var _lightmapA:GLUniformLocation;
+	private var _lightmapB:GLUniformLocation;
+	private var _colorScratch:Float32Array;
 	private var _hasShadow:Bool;
 	private var _hasLocal:Bool;
 	private var _maps:Bool;
@@ -45,7 +61,8 @@ class SurfaceUniforms3D {
 	private var _surfaces:Float32Array;
 	private var _colors:Float32Array;
 
-	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false) {
+	public function new(gl:WebGLRenderContext, uniform:String->GLUniformLocation, multi:Bool, shadow:Bool, local:Bool, maps:Bool, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false,
+			custom:Bool = false, toon:Bool = false, rim:Bool = false, lightmap:Bool = false) {
 		_gl = gl;
 		_hasShadow = shadow;
 		_cloudShadow = cloudShadow;
@@ -53,6 +70,10 @@ class SurfaceUniforms3D {
 		_maps = maps;
 		_normal = normal;
 		_ibl = ibl;
+		_custom = custom;
+		_toon = toon;
+		_rim = rim;
+		_lightmap = lightmap;
 		_world = uniform("uWorld");
 		_env = uniform("uEnv[0]");
 		_surface = uniform(multi ? "uSurface[0]" : "uSurface");
@@ -85,6 +106,31 @@ class SurfaceUniforms3D {
 			_iblB = uniform("uIblB");
 			_probeA = uniform("uProbeA");
 			_probeB = uniform("uProbeB");
+		}
+		if (custom) {
+			_shaderParams = uniform("uShaderParams[0]");
+			#if lime_webgl
+			_custom = _shaderParams != null;
+			#else
+			_custom = _shaderParams >= 0;
+			#end
+			if (_custom) _paramValues = new Float32Array(16);
+		}
+		if (toon || rim) _colorScratch = new Float32Array(4);
+		if (toon) {
+			_toonA = uniform("uToonA");
+			_toonB = uniform("uToonB");
+			_toonLight = uniform("uToonLight");
+			_toonShadow = uniform("uToonShadow");
+		}
+		if (rim) {
+			_rimA = uniform("uRimA");
+			_rimColor = uniform("uRimColor");
+		}
+		if (lightmap) {
+			_lightmapMap = uniform("uLightmap");
+			_lightmapA = uniform("uLightmapA");
+			_lightmapB = uniform("uLightmapB");
 		}
 	}
 
@@ -127,11 +173,55 @@ class SurfaceUniforms3D {
 	public function materials(values:Array<Material3D>):Void {
 		for (i in 0...values.length) pack(values[i], i * 4);
 		send();
+		if (_toon || _rim) sendStyle(values[0]);
 	}
 
-	public function material(m:Material3D, textures:TextureCache3D, frame:Int):Void {
+	private function sendStyle(m:Material3D):Void {
+		if (_toon) {
+			var bands:Float = m.toonBands; if (!Math.isFinite(bands)) bands = 2; bands = Math.max(2, Math.min(4, Math.floor(bands + 0.5)));
+			var threshold:Float = finiteOr(m.toonThreshold, 0.35, 0, 1);
+			var softness:Float = finiteOr(m.toonSoftness, 0.08, 0.001, 0.5);
+			var specular:Float = finiteOr(m.toonSpecular, 0.5, 0, 4);
+			var specThreshold:Float = finiteOr(m.toonSpecularThreshold, 0.8, 0, 1);
+			_gl.uniform4f(_toonA, bands, threshold, softness, specular);
+			_gl.uniform4f(_toonB, specThreshold, 0, 0, 0);
+			FrameLighting3D.color(_colorScratch, 0, m.toonLightColor, 1);
+			_gl.uniform4fv(_toonLight, _colorScratch);
+			FrameLighting3D.color(_colorScratch, 0, m.toonShadowColor, 1);
+			_gl.uniform4fv(_toonShadow, _colorScratch);
+		}
+		if (_rim) {
+			var strength:Float = finiteOr(m.rimStrength, 0.5, 0, 8);
+			var power:Float = finiteOr(m.rimPower, 2.5, 0.5, 16);
+			_gl.uniform4f(_rimA, strength, power, 0, 0);
+			FrameLighting3D.color(_colorScratch, 0, m.rimColor, 1);
+			_gl.uniform4fv(_rimColor, _colorScratch);
+		}
+	}
+
+	public function material(m:Material3D, textures:TextureCache3D, frame:Int, lightmapSlot:Int = -1):Void {
 		pack(m, 0);
 		send();
+		if (_custom) {
+			for (i in 0...16) {
+				var value:Float = i < m.shaderParams.length ? m.shaderParams[i] : 0.0;
+				_paramValues[i] = Math.isFinite(value) ? value : 0.0;
+			}
+			_gl.uniform4fv(_shaderParams, _paramValues);
+		}
+		if (_toon || _rim) sendStyle(m);
+		if (_lightmap) {
+			if (m.lightmapTexture != null && lightmapSlot >= 0) {
+				_gl.uniform1i(_lightmapMap, lightmapSlot);
+			} else _gl.uniform1i(_lightmapMap, 0);
+			var su:Float = finiteOr(m.lightmapScaleU, 1, -64, 64);
+			var sv:Float = finiteOr(m.lightmapScaleV, 1, -64, 64);
+			var ou:Float = finiteOr(m.lightmapOffsetU, 0, -64, 64);
+			var ov:Float = finiteOr(m.lightmapOffsetV, 0, -64, 64);
+			var strength:Float = finiteOr(m.lightmapStrength, 1, 0, 8);
+			_gl.uniform4f(_lightmapA, su, sv, ou, ov);
+			_gl.uniform4f(_lightmapB, strength, 0, 0, 0);
+		}
 		if (!_maps) return;
 		var mr:Texture3D = m.metallicRoughnessTexture;
 		var ao:Texture3D = m.occlusionTexture;
@@ -158,6 +248,11 @@ class SurfaceUniforms3D {
 			_gl.uniform1f(_normalScale, Math.max(-4, Math.min(4, scale)));
 		} else if (_normal) _gl.uniform1f(_normalScale, 0);
 		_gl.uniform4f(_mask, m.texture == null ? 0 : 1, mr == null ? 0 : 1, ao == null ? 0 : m.occlusionStrength, glow == null ? 0 : 1);
+	}
+
+	private static inline function finiteOr(value:Float, fallback:Float, min:Float, max:Float):Float {
+		if (!Math.isFinite(value)) return fallback;
+		return value < min ? min : value > max ? max : value;
 	}
 
 	/** 按当前绘制网格绑定的全局 IBL 或局部探针图集与参数，图集固定占用槽 7。 */

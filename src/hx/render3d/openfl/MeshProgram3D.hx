@@ -2,6 +2,8 @@ package hx.render3d.openfl;
 
 import hx.animation3d.Skin3D;
 import hx.material3d.Material3D;
+import hx.material3d.MaterialShader3D;
+import StringTools;
 import hx.light.EnvironmentIBL3D;
 import hx.light.ReflectionProbe3D;
 import hx.render3d.SkinBatch3D;
@@ -139,12 +141,15 @@ class MeshProgram3D {
 	private var _lighting:SurfaceUniforms3D;
 	private var _depth:Bool;
 	private var _lit:Bool;
+	private var _custom:Bool;
 
-	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false) {
+	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false,
+			uv0Aux:Bool = false, uv1:Bool = false, vertexColor:Bool = false, customShader:MaterialShader3D = null, toon:Bool = false, rim:Bool = false, lightmap:Bool = false) {
 		_gl = gl;
 		_textured = textured;
 		_depth = pass == 3;
 		_lit = pass == 1 || pass == 2;
+		_custom = customShader != null && _lit;
 		_program = gl.createProgram();
 		if (_program == null) throw "无法创建三维着色程序";
 		var prefix:String = textured ? "#define TEXTURED\n" : "";
@@ -156,12 +161,31 @@ class MeshProgram3D {
 		if (cloudShadow && _lit) prefix += "#define CLOUD_SHADOW\n";
 		if (normal && _lit) prefix += "#define NORMAL_MAP\n";
 		if (ibl && _lit) prefix += "#define IBL\n";
+		if (uv0Aux) prefix += "#define UV0_AUX\n";
+		if (uv1 && _lit) prefix += "#define UV1\n";
+		if (vertexColor && _lit) prefix += "#define VERTEX_COLOR\n";
+		if (customShader != null && _lit) {
+			prefix += "#define CUSTOM_SHADER\n";
+			if (customShader.surfaceCode != null) prefix += "#define CUSTOM_SURFACE\n";
+			if (customShader.shadeCode != null) prefix += "#define CUSTOM_SHADE\n";
+		}
+		if (toon && _lit) prefix += "#define TOON\n";
+		if (rim && _lit) prefix += "#define RIM\n";
+		if (lightmap && _lit) prefix += "#define LIGHTMAP\n";
 		try {
+			var fragmentSource:String = pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT;
+			var customCode:String = null;
+			if (customShader != null && _lit) {
+				customCode = "";
+				if (customShader.surfaceCode != null) customCode += customShader.surfaceCode + "\n";
+				if (customShader.shadeCode != null) customCode += customShader.shadeCode + "\n";
+				fragmentSource = StringTools.replace(fragmentSource, "// CUSTOM_FUNCTIONS", customCode);
+			}
 			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
-			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + (pass == 0 ? FRAGMENT : _depth ? SurfaceShader3D.DEPTH : SurfaceShader3D.FRAGMENT));
+			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + fragmentSource);
 			gl.bindAttribLocation(_program, 0, "aVertex");
 			var nextAttribute:Int = 1;
-			if (textured) gl.bindAttribLocation(_program, nextAttribute++, "aUV");
+			if (textured || uv0Aux) gl.bindAttribLocation(_program, nextAttribute++, "aUV");
 			if (joints > 0) {
 				gl.bindAttribLocation(_program, nextAttribute++, "aJoints");
 				gl.bindAttribLocation(_program, nextAttribute++, "aWeights");
@@ -169,6 +193,8 @@ class MeshProgram3D {
 			if (_lit) {
 				gl.bindAttribLocation(_program, nextAttribute++, "aNormal");
 				if (normal) gl.bindAttribLocation(_program, nextAttribute++, "aTangent");
+				if (vertexColor) gl.bindAttribLocation(_program, nextAttribute++, "aVertexColor");
+				if (uv1) gl.bindAttribLocation(_program, nextAttribute++, "aUV1");
 			}
 			if (instanced) {
 				var first:Int = nextAttribute;
@@ -179,7 +205,8 @@ class MeshProgram3D {
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
-			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit, normal && _lit, ibl && _lit);
+			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit, normal && _lit, ibl && _lit,
+				customShader != null, toon, rim, lightmap);
 			if (multi) {
 				_color = uniform("uTint[0]");
 				_samplers = [for (i in 0...SkinBatch3D.MAX_SLOTS) uniform("uTex" + i)];
@@ -201,6 +228,8 @@ class MeshProgram3D {
 
 	private function uniform(name:String):GLUniformLocation {
 		var value:GLUniformLocation = _gl.getUniformLocation(_program, name);
+		// 调用方片元函数可以完全替代内置光照，允许链接器裁掉未使用的参数。
+		if (_custom && name != "uMVP" && name != "uSkin[0]") return value;
 		#if lime_webgl
 		if (value == null) throw "三维着色器缺少参数 " + name;
 		#else
@@ -230,12 +259,12 @@ class MeshProgram3D {
 			(c & 255) * scale * data[offset + 2], value.alpha);
 	}
 
-	public function material(value:Material3D, textures:TextureCache3D, frame:Int):Void {
+	public function material(value:Material3D, textures:TextureCache3D, frame:Int, lightmapSlot:Int = -1):Void {
 		if (_depth) {
 			if (_textured) _gl.uniform3f(_alpha, 0, value.alphaCutoff, value.maskFactor);
 			return;
 		}
-		if (_lit) _lighting.material(value, textures, frame);
+		if (_lit) _lighting.material(value, textures, frame, lightmapSlot);
 		var scale:Float = (_lit ? 1 : value.alpha) / 255;
 		var color:Int = value.color;
 		_gl.uniform4f(_color, ((color >> 16) & 255) * scale, ((color >> 8) & 255) * scale, (color & 255) * scale, value.alpha);
@@ -266,6 +295,11 @@ class MeshProgram3D {
 	public inline function ibl(res:EnvironmentIBL3D, frame:Int, diffuse:Float, specular:Float, rotationY:Float,
 			probe:ReflectionProbe3D):Void {
 		_lighting.ibl(res, frame, diffuse, specular, rotationY, probe);
+	}
+
+	/** 切回当前程序；定向绘制描边后恢复主程序状态，不上传额外 uniform。 */
+	public inline function activate():Void {
+		_gl.useProgram(_program);
 	}
 
 	public function skin(value:Skin3D):Void {

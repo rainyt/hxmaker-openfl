@@ -52,8 +52,8 @@ class TextureCache3D {
 		_maxSize = maxSize;
 		_maxCube = maxCube;
 		_canStore = GlCompat3D.hasFunction(gl, "pixelStorei");
-		// 预置 0..7 槽位（材质 0..3、主光阴影 4、P3 云影/噪声 5、法线 6、IBL/探针 7），缺失槽位按 null 恢复保护。
-		for (_ in 0...8) {
+		// 预置 0..8 槽位（材质 0..3、主光阴影 4、P3 云影/噪声 5、法线 6、IBL/探针 7、Lightmap 8），缺失槽位按 null 恢复保护。
+		for (_ in 0...9) {
 			_previous.push(null);
 			_bound.push(null);
 			_previousCube.push(null);

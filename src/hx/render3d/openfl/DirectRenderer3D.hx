@@ -12,6 +12,7 @@ import hx.geom.Vector3D;
 import hx.light.Environment3D;
 import hx.geometry3d.Geometry3D;
 import hx.material3d.Material3D;
+import hx.material3d.MaterialShader3D;
 import hx.render3d.RenderQueue3D;
 import hx.render3d.BatchMode3D;
 import hx.render3d.SkinBatch3D;
@@ -108,6 +109,37 @@ class DirectRenderer3D {
 	private var _iblFrameAtlases:Array<Texture3D> = [];
 	private var _iblDiffReads:Int = 0;
 	private var _iblSpecReads:Int = 0;
+	private var _qualityAllowOutlines:Bool = true;
+	private var _customPrograms:Map<Int, Map<Int, MeshProgram3D>> = [];
+	private var _customFailures:Map<Int, Map<Int, String>> = [];
+	private var _featureSkips:Map<Int, Int> = [];
+	private var _featureWarnings:Map<Int, String> = [];
+	private var _outlinePrograms:Map<Int, OutlineProgram3D> = [];
+	private var _outlineFailed:Bool = false;
+	private var _outlineFailure:String;
+	private var _outlineFrontFaceSaved:Bool = false;
+	private var _outlinePrevFrontFace:Int = 0;
+	private var _outlinePrevCullMode:Int = 0;
+	private var _frameCustomNote:String;
+	private var _frameToonNote:String;
+	private var _frameLightmapNote:String;
+	private var _failedLightmap:Texture3D;
+	private var _failedLightmapFrame:Int = -1;
+	private var _lightmapFailure:String;
+	private var _frameExtNote:String;
+	private var _frameOutlineNote:String;
+	private var _customRequested:Int = 0;
+	private var _customDraws:Int = 0;
+	private var _toonDraws:Int = 0;
+	private var _rimDraws:Int = 0;
+	private var _vertexColorDraws:Int = 0;
+	private var _uv1Draws:Int = 0;
+	private var _lightmapRequested:Int = 0;
+	private var _lightmapDraws:Int = 0;
+	private var _lightmapReads:Int = 0;
+	private var _outlineRequested:Int = 0;
+	private var _outlineDraws:Int = 0;
+	private var _outlineTriangles:Int = 0;
 	private var _probeChoices:Array<ProbeChoice3D> = [];
 	private var _probeCursor:Int = 0;
 	private var _probeCacheScene:Scene3D;
@@ -116,13 +148,20 @@ class DirectRenderer3D {
 	private var _probeCacheState:Int = 0;
 	private var _activeScene:Scene3D;
 	private var _lastAtlas:Texture3D;
-	private var _tangentKeys:ObjectMap<{}, TangentBufferKey3D> = new ObjectMap();
+	private var _layoutKeys:ObjectMap<{}, Array<LayoutBufferKey3D>> = new ObjectMap();
 	private var _cached:Bool;
 	private var _warning:String;
 	private static inline var BASE:Int = 0;
 	private static inline var LIT:Int = 1;
 	private static inline var SHADOWED:Int = 2;
 	private static inline var DEPTH:Int = 3;
+	private static inline var CUSTOM_BIT:Int = 2048;
+	private static inline var TOON_BIT:Int = 4096;
+	private static inline var RIM_BIT:Int = 8192;
+	private static inline var VERTEX_COLOR_BIT:Int = 16384;
+	private static inline var UV1_BIT:Int = 32768;
+	private static inline var LIGHTMAP_BIT:Int = 65536;
+	private static inline var UV0_AUX_BIT:Int = 131072;
 	private var _pass:Int = BASE;
 	private var _withNormals:Bool = false;
 	private var _vectors:Int;
@@ -274,6 +313,26 @@ class DirectRenderer3D {
 		else if (_frameIblNote.indexOf(reason) < 0) _frameIblNote += "；" + reason;
 	}
 
+	private function noteExtension(kind:Int, reason:String):Void {
+		if (reason == null) return;
+		var current:String = switch (kind) {
+			case 1: _frameCustomNote;
+			case 2: _frameToonNote;
+			case 3: _frameLightmapNote;
+			case 4: _frameOutlineNote;
+			default: _frameExtNote;
+		};
+		if (current == null) current = reason;
+		else if (current.indexOf(reason) < 0) current += "；" + reason;
+		switch (kind) {
+			case 1: _frameCustomNote = current;
+			case 2: _frameToonNote = current;
+			case 3: _frameLightmapNote = current;
+			case 4: _frameOutlineNote = current;
+			default: _frameExtNote = current;
+		}
+	}
+
 	private function cacheNormalFailure(reason:String):Void {
 		if (_normalFailed) return;
 		_normalFailed = true;
@@ -363,11 +422,17 @@ class DirectRenderer3D {
 		if (specular > 0.0001) _iblSpecReads = 2;
 	}
 
-	private function bufferKeyFor(target:{}):{} {
-		var key:TangentBufferKey3D = _tangentKeys.get(target);
+	private function bufferKeyFor(target:{}, flags:Int):{} {
+		var keys:Array<LayoutBufferKey3D> = _layoutKeys.get(target);
+		if (keys == null) {
+			keys = [];
+			_layoutKeys.set(target, keys);
+		}
+		while (keys.length <= flags) keys.push(null);
+		var key:LayoutBufferKey3D = keys[flags];
 		if (key == null) {
-			key = new TangentBufferKey3D(target);
-			_tangentKeys.set(target, key);
+			key = new LayoutBufferKey3D(target, flags);
+			keys[flags] = key;
 		}
 		return key;
 	}
@@ -375,8 +440,22 @@ class DirectRenderer3D {
 	private function retainedBuffer(target:{}):GeometryBuffer3D {
 		var buffer:GeometryBuffer3D = _buffers.get(target);
 		if (buffer != null) return buffer;
-		var key:TangentBufferKey3D = _tangentKeys.get(target);
-		return key == null ? null : _buffers.get(key);
+		var keys:Array<LayoutBufferKey3D> = _layoutKeys.get(target);
+		if (keys != null) for (i in 1...keys.length) {
+			var key:LayoutBufferKey3D = keys[i];
+			if (key != null && _buffers.exists(key)) return _buffers.get(key);
+		}
+		return null;
+	}
+
+	private function restoreOutlineState():Void {
+		if (!_outlineFrontFaceSaved) return;
+		_outlineFrontFaceSaved = false;
+		try {
+			_gl.disable(_gl.CULL_FACE);
+			_gl.frontFace(_outlinePrevFrontFace);
+			_gl.cullFace(_outlinePrevCullMode);
+		} catch (_:Dynamic) {}
 	}
 
 	private function cacheCloudShadowFailure(reason:String):Void {
@@ -434,6 +513,7 @@ class DirectRenderer3D {
 		var maxNormalSize:Int = quality == null ? 0 : quality.maxNormalTextureSize;
 		var allowIbl:Bool = quality == null ? true : quality.allowIBL;
 		var maxIblSize:Int = quality == null ? 0 : quality.maxIBLSize;
+		var allowOutlines:Bool = quality == null ? true : quality.allowOutlines;
 		if (quality != null && quality.tier == AUTO) {
 			// 自动档先按设备推荐档限制，再叠加调用方在配置对象上的自定义上限。
 			switch (_caps.recommended) {
@@ -442,6 +522,7 @@ class DirectRenderer3D {
 					allowBloom = false;
 					maxLocal = 0;
 					allowIbl = false;
+					allowOutlines = false;
 					if (maxNormalSize <= 0 || maxNormalSize > 256) maxNormalSize = 256;
 				case MEDIUM:
 					allowBloom = false;
@@ -459,6 +540,7 @@ class DirectRenderer3D {
 		_qualityAllowNormal = allowNormal;
 		_qualityMaxNormal = maxNormalSize;
 		_qualityAllowIbl = allowIbl;
+		_qualityAllowOutlines = allowOutlines;
 		if (_qualityMaxIbl != maxIblSize) _probeChoices.resize(0);
 		_qualityMaxIbl = maxIblSize;
 		_skyWarning = null;
@@ -475,6 +557,10 @@ class DirectRenderer3D {
 		_lastAtlas = null;
 		_iblFrameAtlases.resize(0);
 		_iblDiffReads = _iblSpecReads = 0;
+		_frameCustomNote = _frameToonNote = _frameLightmapNote = _frameExtNote = _frameOutlineNote = null;
+		_customRequested = _customDraws = _toonDraws = _rimDraws = _vertexColorDraws = _uv1Draws = 0;
+		_lightmapRequested = _lightmapDraws = _lightmapReads = 0;
+		_outlineRequested = _outlineDraws = _outlineTriangles = 0;
 		_meshCloudShadowBit = 0;
 		_cloudShadowDraws = 0;
 		if (_environment != null && _environment.skyEnabled) _skyPlan.resolve(_environment, _effectiveTier, _caps.maxTextureSize, _slots);
@@ -511,7 +597,7 @@ class DirectRenderer3D {
 			// 切换布局时只保留一种交错格式，未开启光照的场景不增加法线带宽。
 			for (entry in _resident) releaseGeometry(entry);
 			_buffers.clear();
-			_tangentKeys.clear();
+			_layoutKeys.clear();
 			#if hxmaker_3d_profile
 			_profile.releasedResources += _resident.length;
 			_residentBytes = _indexBytes = 0;
@@ -585,7 +671,7 @@ class DirectRenderer3D {
 		#if hxmaker_3d_profile
 		var queueStart:Float = RenderProfile3D.now();
 		#end
-		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP, clockwise ? width : height, clockwise);
+		_queue.collect(scene.root, _viewProjection, _shadow == null ? null : _lighting.lightVP, clockwise ? width : height, clockwise, lit);
 		scene.stats.recordLod(_queue.lodMeshes, _queue.lodSavedTriangles);
 		#if hxmaker_3d_profile
 		_profile.queueMs = RenderProfile3D.now() - queueStart;
@@ -649,7 +735,7 @@ class DirectRenderer3D {
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culledCount, _queue.transparent.length, _textures.count, _gpuDraws,
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
-		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls);
+		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls, _outlineDraws);
 		var cloudShadowActual:Bool = _skyCalls > 0 && _skyPlan.volumeMode != 0 && _cloudShadowDraws > 0;
 		if (_skyCalls > 0 && _skyPlan.statsMode != null)
 			scene.stats.recordSky(_skyPlan.statsMode, _skyPlan.blend, _skyPlan.clouds, _skyPlan.textureReads,
@@ -670,6 +756,15 @@ class DirectRenderer3D {
 		scene.stats.recordMaterials(_normalRequested, _normalDraws, _normalDraws > 0 ? 1 : 0, _frameNormalNote, _iblRequested || _iblExplicitRequested, iblMode,
 			_iblProbeDraws, _iblGlobalDraws, _iblStatsWidth, _iblStatsHeight, _iblStatsBytes, _iblStatsSamples,
 			_iblDiffReads, _iblSpecReads, _frameIblNote);
+		if (_failedLightmap != null && _failedLightmapFrame != _frame) {
+			_failedLightmap = null;
+			_lightmapFailure = null;
+		}
+		var extWarning:String = _frameExtNote;
+		if (_frameToonNote != null) extWarning = extWarning == null ? _frameToonNote
+			: extWarning.indexOf(_frameToonNote) < 0 ? extWarning + "；" + _frameToonNote : extWarning;
+		scene.stats.recordExtensions(_customRequested, _customDraws, _frameCustomNote, _toonDraws, _rimDraws, _vertexColorDraws, _uv1Draws,
+			_lightmapRequested, _lightmapDraws, _lightmapReads, _frameLightmapNote, _outlineRequested, _outlineDraws, _outlineTriangles, _frameOutlineNote, extWarning);
 		#if hxmaker_3d_profile
 		var quadBytes:Int = _screen == null ? 0 : _screen.bufferBytes();
 		var streamBytes:Int = _particles == null ? 0 : _particles.bufferBytes();
@@ -696,6 +791,8 @@ class DirectRenderer3D {
 			if (_instances != null && mesh.instances != null) _instances.retain(mesh.instances, _frame);
 			var mat:Material3D = mesh.material;
 			if (mat.texture != null) _textures.retain(mat.texture, _frame);
+			if (lit && mat.lit && mat.lightmapTexture != null && mat.lightmapStrength > 0)
+				_textures.retain(mat.lightmapTexture, _frame);
 			if (lit && mat.hasSurfaceMaps()) {
 				if (mat.metallicRoughnessTexture != null) _textures.retain(mat.metallicRoughnessTexture, _frame);
 				if (mat.occlusionTexture != null) _textures.retain(mat.occlusionTexture, _frame);
@@ -877,7 +974,13 @@ class DirectRenderer3D {
 			#end
 			if (_queue.transparent.length > 0) {
 				_bridge.beginTransparent();
-				for (mesh in _queue.transparent) drawMesh(mesh);
+				for (mesh in _queue.transparent) {
+					if (mesh.material.outline && mesh.material.outlineWidth > 0) {
+						_outlineRequested++;
+						noteExtension(4, "透明/混合队列不支持描边");
+					}
+					drawMesh(mesh, null, 0, 0, false);
+				}
 			}
 			#if hxmaker_3d_profile
 			if (_queue.transparent.length > 0) _profile.mainMs += RenderProfile3D.now() - mark;
@@ -909,6 +1012,7 @@ class DirectRenderer3D {
 			#if hxmaker_3d_profile
 			_gpuTimer.end();
 			#end
+			restoreOutlineState();
 			_textures.restore();
 			_bridge.restore();
 			throw error;
@@ -917,6 +1021,7 @@ class DirectRenderer3D {
 		mark = RenderProfile3D.now();
 		_gpuTimer.end();
 		#end
+		restoreOutlineState();
 		_textures.restore();
 		_bridge.restore();
 		#if hxmaker_3d_profile
@@ -926,7 +1031,18 @@ class DirectRenderer3D {
 	}
 
 
-	/** 统计可见队列中请求法线贴图的受光网格，供面板区分请求与实际。 */
+
+	private static inline function extensionVariant(base:Int, custom:Bool, toon:Bool, rim:Bool, vertexColor:Bool, uv1:Bool, lightmap:Bool, uv0Aux:Bool):Int {
+		var v:Int = base;
+		if (custom) v |= CUSTOM_BIT;
+		if (toon) v |= TOON_BIT;
+		if (rim) v |= RIM_BIT;
+		if (vertexColor) v |= VERTEX_COLOR_BIT;
+		if (uv1) v |= UV1_BIT;
+		if (lightmap) v |= LIGHTMAP_BIT;
+		if (uv0Aux) v |= UV0_AUX_BIT;
+		return v;
+	}
 
 	private inline function canSkin(binding:SkinBinding3D):Bool {
 		return binding.skin.gpuEnabled && binding.skin.matrices.length <= _jointLimit;
@@ -969,7 +1085,7 @@ class DirectRenderer3D {
 			drawMesh(section.parts[0], section.parts.length == 1 ? null : section);
 	}
 
-	private function drawMesh(mesh:Mesh3D, batch:SkinBatch3D = null, first:Int = 0, length:Int = 0):Void {
+	private function drawMesh(mesh:Mesh3D, batch:SkinBatch3D = null, first:Int = 0, length:Int = 0, outlineAllowed:Bool = true):Void {
 		var geometry:Geometry3D = mesh.drawGeometry;
 		var binding:SkinBinding3D = mesh.skinBinding;
 		var gpu:Bool = binding != null && canSkin(binding);
@@ -1040,17 +1156,177 @@ class DirectRenderer3D {
 			}
 		}
 		var instanced:Bool = mesh.instances != null && _hardware;
-		var variant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
-		if (instanced) variant += 128;
-		variant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit + (normalMap ? 256 : 0) + (useIbl ? 512 : 0);
-		var program:MeshProgram3D = _programs[variant];
-		if (program == null) {
+		var shader:MaterialShader3D = material.shader;
+		var customRequestedHere:Bool = lit && material.lit && shader != null;
+		var customOn:Bool = customRequestedHere;
+		var toonOn:Bool = lit && material.lit && material.toon;
+		var rimOn:Bool = lit && material.lit && material.rim && Math.isFinite(material.rimStrength) && material.rimStrength > 0;
+		var colorStream:Bool = material.useVertexColor && material.lit && geometry.colors != null && (lit || depth);
+		var vertexColorOn:Bool = lit && colorStream;
+		if (lit && material.lit && material.useVertexColor && geometry.colors == null) noteExtension(5, "缺少顶点色，已跳过顶点色");
+		var lightmapRequested:Bool = lit && material.lit && material.lightmapTexture != null && Math.isFinite(material.lightmapStrength) && material.lightmapStrength > 0;
+		var lightmapOn:Bool = lightmapRequested;
+		var lmUV1:Bool = material.lightmapUV == 1;
+		var uv1Requested:Bool = (lightmapRequested || (depth && material.lit && material.lightmapTexture != null && material.lightmapStrength > 0)) && lmUV1 && geometry.uvs1 != null;
+		var uv1On:Bool = false;
+		var lightmapSlot:Int = -1;
+		if (lightmapOn && (material.lightmapTexture.width > _caps.maxTextureSize || material.lightmapTexture.height > _caps.maxTextureSize)) {
+			lightmapOn = false;
+			noteExtension(3, "光照贴图超过设备尺寸上限");
+		}
+		if (lightmapOn && _failedLightmap == material.lightmapTexture) {
+			_failedLightmapFrame = _frame;
+			lightmapOn = false;
+			noteExtension(3, _lightmapFailure);
+		}
+		if (lightmapOn) {
+			if (lmUV1) {
+				if (geometry.uvs1 == null) {
+					if (geometry.uvs != null) {
+						noteExtension(3, "缺少 TEXCOORD_1，Lightmap 已回退 UV0");
+						lmUV1 = false;
+					} else {
+						noteExtension(3, "缺少 UV，已关闭 Lightmap");
+						lightmapOn = false;
+					}
+				}
+			} else if (geometry.uvs == null) {
+				noteExtension(3, "缺少 UV，已关闭 Lightmap");
+				lightmapOn = false;
+			}
+			if (lightmapOn) {
+				if (_slots >= 9) lightmapSlot = 8;
+				else if (_slots >= 5 && _shadow == null) lightmapSlot = 4;
+				else if (_slots >= 6 && _meshCloudShadowBit == 0) lightmapSlot = 5;
+				else if (_slots >= 7 && !normalMap) lightmapSlot = 6;
+				else if (_slots >= 8 && !useIbl) lightmapSlot = 7;
+				if (lightmapSlot < 0) {
+					noteExtension(3, "纹理槽不足，已关闭 Lightmap");
+					lightmapOn = false;
+				} else {
+					try {
+						_textures.bind(material.lightmapTexture, _frame, lightmapSlot);
+					} catch (error:Dynamic) {
+						_failedLightmap = material.lightmapTexture;
+						_failedLightmapFrame = _frame;
+						_lightmapFailure = "光照贴图上传失败，已回退环境漫射。" + Std.string(error);
+						noteExtension(3, _lightmapFailure);
+						lightmapOn = false;
+						lightmapSlot = -1;
+					}
+				}
+			}
+			uv1On = lightmapOn && lmUV1 && geometry.uvs1 != null;
+		}
+		var uv0Aux:Bool = lit && !textured && geometry.uvs != null && (customOn || (lightmapOn && !lmUV1));
+		// 属性用尽时仅当前实例组逐个提交，不能永久关掉其他组的硬件实例化。
+		if (instanced && lit && (uv1On || vertexColorOn || uv0Aux)) {
+			var required:Int = 6 + ((textured || uv0Aux) ? 1 : 0) + (normalMap ? 1 : 0) + (uv1On ? 1 : 0) + (vertexColorOn ? 1 : 0);
+			if (required > _caps.maxVertexAttribs) {
+				instanced = false;
+				noteExtension(5, "顶点属性不足，当前实例组按实例绘制");
+			}
+		}
+		var baseVariant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
+		if (instanced) baseVariant += 128;
+		baseVariant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit + (normalMap ? 256 : 0) + (useIbl ? 512 : 0);
+		var variant:Int = 0;
+		// 旧材质命中原程序缓存后直接提交，不访问扩展失败表。
+		var program:MeshProgram3D = !(customOn || toonOn || rimOn || vertexColorOn || lightmapOn) ? _programs.get(baseVariant) : null;
+		var customMap:Map<Int, MeshProgram3D> = null;
+		var attempts:Int = 0;
+		while (program == null) {
+			if (++attempts > 24) throw "三维着色程序变体回退次数过多";
+			variant = extensionVariant(baseVariant, customOn, toonOn, rimOn, vertexColorOn, uv1On, lightmapOn, uv0Aux);
+			if (customOn && shader != null) {
+				var failures:Map<Int, String> = _customFailures.get(shader.id);
+				if (failures != null && failures.exists(variant)) {
+					noteExtension(1, failures.get(variant));
+					customOn = false;
+					uv0Aux = lit && !textured && geometry.uvs != null && (lightmapOn && !lmUV1);
+					continue;
+				}
+			}
+			var skip:Null<Int> = variant < CUSTOM_BIT ? null : _featureSkips.get(variant);
+			if (skip != null) {
+				noteExtension(skip == LIGHTMAP_BIT ? 3 : skip == TOON_BIT ? 2 : 5, _featureWarnings.get(variant));
+				if (skip == TOON_BIT) toonOn = false;
+				else if (skip == RIM_BIT) rimOn = false;
+				else if (skip == LIGHTMAP_BIT) {
+					lightmapOn = false;
+					lightmapSlot = -1;
+				} else if (skip == VERTEX_COLOR_BIT) vertexColorOn = false;
+				uv1On = lightmapOn && lmUV1 && geometry.uvs1 != null;
+				uv0Aux = lit && !textured && geometry.uvs != null && (customOn || (lightmapOn && !lmUV1));
+				continue;
+			}
+			if (customOn && shader != null) {
+				customMap = _customPrograms.get(shader.id);
+				if (customMap != null) program = customMap.get(variant);
+			} else program = _programs.get(variant);
+			if (program != null) break;
 			try {
 				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced,
-					_meshCloudShadowBit != 0, normalMap, useIbl);
-				_programs[variant] = program;
+					_meshCloudShadowBit != 0, normalMap, useIbl, uv0Aux, uv1On, vertexColorOn, customOn ? shader : null, toonOn, rimOn, lightmapOn);
+				if (customOn && shader != null) {
+					if (customMap == null) {
+						customMap = [];
+						_customPrograms.set(shader.id, customMap);
+					}
+					customMap.set(variant, program);
+				} else _programs.set(variant, program);
+				break;
 			} catch (error:Dynamic) {
-				// 逐项关闭可选着色路径后重新选择完整变体，避免复用错误的材质/顶点布局或覆盖已有程序。
+				var skipBit:Int = 0;
+				var kind:Int = 5;
+				var reason:String = null;
+				if (customOn) {
+					skipBit = CUSTOM_BIT;
+					kind = 1;
+					reason = "自定义材质着色器不可用，已回退标准 PBR：" + Std.string(error);
+					if (shader != null) {
+						var failures:Map<Int, String> = _customFailures.get(shader.id);
+						if (failures == null) {
+							failures = [];
+							_customFailures.set(shader.id, failures);
+						}
+						failures.set(variant, reason);
+					}
+				} else if (toonOn) {
+					skipBit = TOON_BIT;
+					kind = 2;
+					reason = "Toon 着色器不可用，已回退标准 PBR：" + Std.string(error);
+				} else if (rimOn) {
+					skipBit = RIM_BIT;
+					kind = 5;
+					reason = "边缘光着色器不可用，已跳过边缘光：" + Std.string(error);
+				} else if (lightmapOn) {
+					skipBit = LIGHTMAP_BIT;
+					kind = 3;
+					reason = "Lightmap 着色器不可用，已回退环境漫射：" + Std.string(error);
+				} else if (vertexColorOn) {
+					skipBit = VERTEX_COLOR_BIT;
+					kind = 5;
+					reason = "顶点色着色器不可用，已跳过顶点色：" + Std.string(error);
+				}
+				if (skipBit != 0) {
+					noteExtension(kind, reason);
+					if (skipBit != CUSTOM_BIT) {
+						_featureSkips.set(variant, skipBit);
+						_featureWarnings.set(variant, reason);
+					}
+					if (skipBit == CUSTOM_BIT) customOn = false;
+					else if (skipBit == TOON_BIT) toonOn = false;
+					else if (skipBit == RIM_BIT) rimOn = false;
+					else if (skipBit == LIGHTMAP_BIT) {
+						lightmapOn = false;
+						lightmapSlot = -1;
+					} else if (skipBit == VERTEX_COLOR_BIT) vertexColorOn = false;
+					uv1On = lightmapOn && lmUV1 && geometry.uvs1 != null;
+					uv0Aux = lit && !textured && geometry.uvs != null && (customOn || (lightmapOn && !lmUV1));
+					continue;
+				}
+				// 6.3 新功能已全部回退；继续原有 6.2 法线/IBL/云影与 GPU 蒙皮回退链。
 				if (normalMap || useIbl || _meshCloudShadowBit != 0) {
 					if (useIbl) {
 						cacheIblFailure("IBL 着色器不可用，已回退半球环境。" + Std.string(error));
@@ -1063,13 +1339,13 @@ class DirectRenderer3D {
 						addSkyWarning(_cloudShadowFailure);
 					}
 					if (normalMap) _normalRequested -= partCount;
-					drawMesh(mesh, batch, first, length);
+					drawMesh(mesh, batch, first, length, outlineAllowed);
 					return;
 				}
 				if (instanced) {
 					trace("[hxmaker] 硬件实例着色器不可用，改为逐实例提交：" + error);
 					_hardware = false;
-					drawMesh(mesh, batch, first, length);
+					drawMesh(mesh, batch, first, length, outlineAllowed);
 					return;
 				}
 				if (depth) throw error;
@@ -1084,26 +1360,36 @@ class DirectRenderer3D {
 					_pass = BASE;
 					_meshCloudShadowBit = 0;
 					trace("[hxmaker] 光照程序不可用：" + error);
-					drawMesh(mesh, batch, first, length);
+					drawMesh(mesh, batch, first, length, outlineAllowed);
 					return;
 				}
 				if (!gpu) throw error;
-				// 某些驱动虽报告足够的 uniform 数量，却不允许矩阵数组动态索引。
 				trace("[hxmaker] 骨骼着色器不可用，回退 CPU 蒙皮：" + error);
 				_gpuDisabled = true;
 				_jointLimit = 0;
-				if (length == 0) drawMesh(mesh, batch);
-				else for (i in first...(first + length)) drawMesh(batch.parts[i]);
+				if (length == 0) drawMesh(mesh, batch, 0, 0, outlineAllowed);
+				else for (i in first...(first + length)) drawMesh(batch.parts[i], null, 0, 0, outlineAllowed);
 				return;
 			}
 		}
-		var attributes:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0) + (lit ? 1 : 0) + (normalMap ? 1 : 0);
-		if (instanced && attributes + 4 > _caps.maxVertexAttribs) {
-			// 法线切线额外占一个顶点属性；超出设备上限时退回逐实例提交，保持旧无切线路径不变。
-			_hardware = false;
-			drawMesh(mesh, batch, first, length);
-			return;
+		var uv0Stream:Bool = textured || uv0Aux;
+		var attrIndex:Int = 1;
+		if (uv0Stream) attrIndex++;
+		var jointsAttr:Int = -1;
+		if (gpu) {
+			jointsAttr = attrIndex;
+			attrIndex += 2;
 		}
+		var normalAttr:Int = 0;
+		if (lit) {
+			normalAttr = attrIndex;
+			attrIndex++;
+			if (normalMap) attrIndex++;
+		}
+		if (lit && vertexColorOn) attrIndex++;
+		if (lit && uv1On) attrIndex++;
+		var attributes:Int = attrIndex;
+		if (attributes > _caps.maxVertexAttribs) throw "三维顶点布局超过设备属性上限";
 		if (_current != program) {
 			#if hxmaker_3d_profile
 			_profile.programBinds++;
@@ -1125,35 +1411,36 @@ class DirectRenderer3D {
 			if (batch != null) baseKey = batch;
 			if (!depth) _cpuDraws += partCount;
 		}
-		var key:{} = tangentStream ? bufferKeyFor(baseKey) : baseKey;
+		var layoutFlags:Int = (tangentStream ? 1 : 0) | (colorStream ? 2 : 0) | (uv1Requested ? 4 : 0);
+		var key:{} = layoutFlags == 0 ? baseKey : bufferKeyFor(baseKey, layoutFlags);
 		var buffer:GeometryBuffer3D = _buffers.get(key);
-		if (buffer == null) buffer = upload(key, mesh, batch, cpu, multi, tangentStream);
+		if (buffer == null) buffer = upload(key, mesh, batch, cpu, multi, tangentStream, colorStream, uv1Requested);
 		else if (_bound != buffer) _gl.bindBuffer(_gl.ARRAY_BUFFER, buffer.handle);
 		if (_bound != buffer) {
 			_bound = buffer;
 			buffer.lastFrame = _frame;
 			if (buffer.elements != null) _gl.bindBuffer(_gl.ELEMENT_ARRAY_BUFFER, buffer.elements);
 			var stride:Int = buffer.stride * 4;
+			var pointerIndex:Int = 1;
 			_gl.vertexAttribPointer(0, 4, _gl.FLOAT, false, stride, 0);
-			if (textured) _gl.vertexAttribPointer(1, multi ? 3 : 2, _gl.FLOAT, false, stride, 16);
-			var tangentBytes:Int = tangentStream ? 16 : 0;
-			var normalOffset:Int = stride - tangentBytes - (_withNormals ? 12 : 0);
-			var weightsStart:Int = normalOffset - (gpu ? 32 : 0);
+			if (uv0Stream) {
+				_gl.vertexAttribPointer(pointerIndex++, multi ? 3 : 2, _gl.FLOAT, false, stride, 16);
+			}
 			if (gpu) {
-				var jointAttr:Int = 1 + (textured ? 1 : 0);
-				_gl.vertexAttribPointer(jointAttr, 4, _gl.FLOAT, false, stride, weightsStart);
-				_gl.vertexAttribPointer(jointAttr + 1, 4, _gl.FLOAT, false, stride, weightsStart + 16);
+				_gl.vertexAttribPointer(pointerIndex++, 4, _gl.FLOAT, false, stride, buffer.weightsOffset * 4);
+				_gl.vertexAttribPointer(pointerIndex++, 4, _gl.FLOAT, false, stride, (buffer.weightsOffset + 4) * 4);
 			}
 			if (lit) {
-				var normalAttr:Int = 1 + (textured ? 1 : 0) + (gpu ? 2 : 0);
-				_gl.vertexAttribPointer(normalAttr, 3, _gl.FLOAT, false, stride, normalOffset);
-				if (normalMap) _gl.vertexAttribPointer(normalAttr + 1, 4, _gl.FLOAT, false, stride, stride - 16);
+				_gl.vertexAttribPointer(pointerIndex++, 3, _gl.FLOAT, false, stride, buffer.normalOffset * 4);
+				if (normalMap) _gl.vertexAttribPointer(pointerIndex++, 4, _gl.FLOAT, false, stride, buffer.tangentOffset * 4);
 			}
+			if (lit && vertexColorOn) _gl.vertexAttribPointer(pointerIndex++, 4, _gl.FLOAT, false, stride, buffer.colorOffset * 4);
+			if (lit && uv1On) _gl.vertexAttribPointer(pointerIndex++, 2, _gl.FLOAT, false, stride, buffer.uv1Offset * 4);
 		}
 		if (cpu && buffer.version != binding.skin.version) {
 			var dst:Int = 0;
-			var normalOffset:Int = buffer.stride - (tangentStream ? 4 : 0) - (_withNormals ? 3 : 0);
-			var tangentOffset:Int = buffer.stride - 4;
+			var normalOffset:Int = buffer.normalOffset;
+			var tangentOffset:Int = buffer.tangentOffset;
 			for (part in 0...partCount) {
 				var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 				var vertices:Array<Float> = member.skinBinding.vertices();
@@ -1176,13 +1463,17 @@ class DirectRenderer3D {
 			buffer.version = binding.skin.version;
 		}
 		var projection:Matrix3D = depth ? _lighting.lightVP : _viewProjection;
+		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
+		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
+		var copies:Int = mesh.instances == null ? 1 : mesh.instances.count;
+		var calls:Int = 1;
 		if (multi && !depth) {
 			program.materials(batch.materials);
 			for (slot in 0...batch.materials.length) _textures.bind(batch.materials[slot].texture, _frame, slot);
 			_multiBatches++;
 		} else if (_material != material) {
 			_material = material;
-			program.material(material, _textures, _frame);
+			program.material(material, _textures, _frame, lightmapSlot);
 			if (textured && material.texture != null) _textures.bind(material.texture, _frame);
 		}
 		if (useIbl) {
@@ -1190,10 +1481,9 @@ class DirectRenderer3D {
 				probe == null ? _environment.iblSpecularIntensity : probe.specularIntensity,
 				probe == null ? _environment.iblRotationY : probe.rotationY, probe);
 		}
-		var start:Int = length > 0 ? batch.layout.offsets[first] : 0;
-		var count:Int = length > 0 ? batch.layout.offsets[first + length] - start : buffer.count;
-		var copies:Int = mesh.instances == null ? 1 : mesh.instances.count;
-		var calls:Int = 1;
+		if (outlineAllowed && !depth && material.outline) {
+			drawOutline(mesh, buffer, start, count, partCount, normalAttr, jointsAttr, gpu, world, projection, material, program, lit);
+		}
 		if (instanced) {
 			if (_instances == null) _instances = new InstanceStreams3D(_gl);
 			_instances.bind(mesh.instances, attributes, _frame);
@@ -1203,7 +1493,7 @@ class DirectRenderer3D {
 			} catch (error:Dynamic) {
 				trace("[hxmaker] 硬件实例绘制不可用，改为逐实例提交：" + error);
 				_hardware = false;
-				drawMesh(mesh, batch, first, length);
+				drawMesh(mesh, batch, first, length, outlineAllowed);
 				return;
 			}
 			if (!depth) {
@@ -1211,7 +1501,6 @@ class DirectRenderer3D {
 				_hardwareCount += copies;
 			}
 		} else if (mesh.instances != null) {
-			// 兼容路径只复用一个临时矩阵，保持每个实例的颜色与变换。
 			for (id in 0...copies) {
 				mesh.instances.getTransformAt(id, _instanceWorld);
 				_instanceWorld.append(world);
@@ -1242,11 +1531,97 @@ class DirectRenderer3D {
 			var specular:Float = probe != null ? probe.specularIntensity : _environment.iblSpecularIntensity;
 			recordIblAtlas(iblRes, diffuse, specular);
 		}
-		// 三种主通道路径均已成功提交；云影只记录是否提交过一次，深度与回退路径掩码为 0。
+		if (customRequestedHere) _customRequested += partCount;
+		if (lightmapRequested) _lightmapRequested += partCount;
+		if (customOn) _customDraws += partCount;
+		if (toonOn) _toonDraws += partCount;
+		if (rimOn) _rimDraws += partCount;
+		if (vertexColorOn) _vertexColorDraws += partCount;
+		if (uv1On) _uv1Draws += partCount;
+		if (lightmapOn) {
+			_lightmapDraws += partCount;
+			_lightmapReads = 1;
+		}
 		if (_meshCloudShadowBit != 0) _cloudShadowDraws = 1;
 		if (buffer.elements != null) _indexedCalls += calls;
 		_calls += calls;
 		_triangles += Std.int(count / 3) * copies;
+	}
+
+	/** 描边仅在主不透明通道按可见网格额外提交；失败或组合不支持时只跳过描边。 */
+	private function drawOutline(mesh:Mesh3D, buffer:GeometryBuffer3D, start:Int, count:Int, partCount:Int, normalAttr:Int, jointsAttr:Int,
+			gpu:Bool, world:Matrix3D, projection:Matrix3D, material:Material3D, mainProgram:MeshProgram3D, lit:Bool):Void {
+		if (!(material.outlineWidth > 0) || !Math.isFinite(material.outlineWidth)) return;
+		_outlineRequested += partCount;
+		if (!_qualityAllowOutlines) {
+			noteExtension(4, "画质限制已关闭描边");
+			return;
+		}
+		if (!lit || !_withNormals || !material.lit) {
+			noteExtension(4, "无光照布局不支持描边");
+			return;
+		}
+		if (material.alpha != 1 || material.blendTextureAlpha || material.alphaCutoff >= 0) {
+			noteExtension(4, "透明或裁剪材质不支持描边");
+			return;
+		}
+		if (mesh.instances != null) {
+			noteExtension(4, "实例组不支持描边");
+			return;
+		}
+		if (_outlineFailed) {
+			noteExtension(4, _outlineFailure);
+			return;
+		}
+		var outlineKey:Int = normalAttr | ((gpu ? jointsAttr + 1 : 0) << 8) | ((gpu ? _jointLimit : 0) << 16);
+		var program:OutlineProgram3D = _outlinePrograms.get(outlineKey);
+		if (program == null) {
+			try {
+				program = new OutlineProgram3D(_gl, normalAttr, gpu ? _jointLimit : 0, gpu ? jointsAttr : -1);
+				_outlinePrograms.set(outlineKey, program);
+			} catch (error:Dynamic) {
+				_outlineFailed = true;
+				_outlineFailure = "描边着色器不可用，已跳过描边：" + Std.string(error);
+				noteExtension(4, _outlineFailure);
+				return;
+			}
+		}
+		var m:Array<Float> = world.rawData;
+		var det:Float = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+		_mvp.copyRawDataFrom(world.rawData);
+		_mvp.append(projection);
+		for (i in 0...16) _values[i] = _mvp.rawData[i];
+		try {
+			if (!_outlineFrontFaceSaved) {
+				_outlinePrevFrontFace = _gl.getParameter(_gl.FRONT_FACE);
+				_outlinePrevCullMode = _gl.getParameter(_gl.CULL_FACE_MODE);
+				#if hxmaker_3d_profile
+				_bridge.stateQueries += 2;
+				#end
+				_outlineFrontFaceSaved = true;
+			}
+			program.bind();
+			program.matrices(_values, world.rawData, projection.rawData, _frame);
+			if (gpu) program.skin(mesh.skinBinding.skin);
+			program.style(Math.max(0.05, Math.min(8, material.outlineWidth)), 2.0 / _bridge.width, 2.0 / _bridge.height, material.outlineColor);
+			_gl.enable(_gl.CULL_FACE);
+			_gl.cullFace(_gl.FRONT);
+			_gl.frontFace(det < 0 ? _gl.CW : _gl.CCW);
+			drawRange(buffer, start, count);
+			_gl.disable(_gl.CULL_FACE);
+			mainProgram.activate();
+			#if hxmaker_3d_profile
+			_profile.programBinds += 2;
+			#end
+			_outlineDraws++;
+			_outlineTriangles += Std.int(count / 3);
+		} catch (error:Dynamic) {
+			_gl.disable(_gl.CULL_FACE);
+			mainProgram.activate();
+			_outlineFailed = true;
+			_outlineFailure = "描边绘制失败，已跳过描边：" + Std.string(error);
+			noteExtension(4, _outlineFailure);
+		}
 	}
 
 	private inline function drawRange(buffer:GeometryBuffer3D, start:Int, count:Int):Void {
@@ -1263,9 +1638,19 @@ class DirectRenderer3D {
 	}
 
 	/** 首次上传时按布局直接写入最终交错缓冲，不创建合并后的场景对象或网格副本。 */
-	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool, tangent:Bool):GeometryBuffer3D {
+	private function upload(key:{}, mesh:Mesh3D, batch:SkinBatch3D, cpu:Bool, multi:Bool, tangent:Bool, colorStream:Bool, uv1Stream:Bool):GeometryBuffer3D {
 		var geometry:Geometry3D = mesh.drawGeometry;
-		var stride:Int = 4 + (geometry.uvs == null ? 0 : 2) + (multi ? 1 : 0) + (cpu || geometry.influences == null ? 0 : 8) + (_withNormals ? 3 : 0) + (tangent ? 4 : 0);
+		var hasUv0:Bool = geometry.uvs != null;
+		var uv0Floats:Int = hasUv0 ? (multi ? 3 : 2) : 0;
+		var weightsFloats:Int = (cpu || geometry.influences == null) ? 0 : 8;
+		var uv1Floats:Int = uv1Stream ? 2 : 0;
+		var colorFloats:Int = colorStream ? 4 : 0;
+		var weightsOffset:Int = 4 + uv0Floats;
+		var uv1Offset:Int = weightsOffset + weightsFloats;
+		var colorOffset:Int = uv1Offset + uv1Floats;
+		var normalOffset:Int = colorOffset + colorFloats;
+		var tangentOffset:Int = normalOffset + (_withNormals ? 3 : 0);
+		var stride:Int = tangentOffset + (tangent ? 4 : 0);
 		var count:Int = batch == null ? geometry.elementCount : batch.layout.elementCount;
 		var unique:Int = batch == null ? geometry.vertexCount : batch.layout.vertexCount;
 		var hasIndices:Bool = batch == null ? geometry.indexed : batch.layout.indexed;
@@ -1284,6 +1669,8 @@ class DirectRenderer3D {
 			var member:Mesh3D = batch == null ? mesh : batch.parts[part];
 			var source:Geometry3D = member.drawGeometry;
 			var uv:Array<Float> = source.uvs;
+			var uv1:Array<Float> = uv1Stream ? source.uvs1 : null;
+			var colors:Array<Float> = colorStream ? source.colors : null;
 			var weights:Array<Float> = cpu ? null : source.influences;
 			var vertices:Array<Float> = cpu ? member.skinBinding.vertices() : source.getVertexData();
 			var normals:Array<Float> = _withNormals ? (cpu ? member.skinBinding.normals() : source.normals()) : null;
@@ -1307,6 +1694,14 @@ class DirectRenderer3D {
 					if (multi) values[offset++] = slot;
 				}
 				if (weights != null) for (j in 0...8) values[offset++] = weights[i * 8 + j];
+				if (uv1Stream) {
+					if (uv1 != null) for (j in 0...2) values[offset++] = uv1[i * 2 + j];
+					else for (_ in 0...2) values[offset++] = 0.0;
+				}
+				if (colorStream) {
+					if (colors != null) for (j in 0...4) values[offset++] = colors[i * 4 + j];
+					else for (j in 0...4) values[offset++] = j == 3 ? 1.0 : 0.0;
+				}
 				if (_withNormals) for (j in 0...3) values[offset++] = normals[i * 3 + j];
 				if (tangent) {
 					if (tangents != null) for (j in 0...4) values[offset++] = tangents[i * 4 + j];
@@ -1320,7 +1715,9 @@ class DirectRenderer3D {
 			key: key, handle: handle, lastFrame: _frame, stride: stride, count: count,
 			createdFrame: _frame, keepFrame: -1, byteSize: values.length * 4.0 + count * 1.0 * indexSize,
 			elements: null, indexSize: indexSize, vertexCount: vertexCount, expanded: expanded,
-			dynamicData: cpu ? values : null, version: cpu ? mesh.skinBinding.skin.version : -1
+			dynamicData: cpu ? values : null, version: cpu ? mesh.skinBinding.skin.version : -1,
+			uv1Offset: uv1Offset, weightsOffset: weightsOffset, colorOffset: colorOffset,
+			normalOffset: normalOffset, tangentOffset: tangentOffset
 		};
 		_resident.push(buffer);
 		_buffers.set(key, buffer);
@@ -1344,7 +1741,16 @@ class DirectRenderer3D {
 	}
 
 	private inline function releaseGeometry(buffer:GeometryBuffer3D):Void {
-		if (buffer.key is TangentBufferKey3D) _tangentKeys.remove((cast buffer.key:TangentBufferKey3D).target);
+		if (buffer.key is LayoutBufferKey3D) {
+			var layoutKey:LayoutBufferKey3D = cast buffer.key;
+			var keys:Array<LayoutBufferKey3D> = _layoutKeys.get(layoutKey.target);
+			if (keys != null) {
+				if (layoutKey.flags < keys.length) keys[layoutKey.flags] = null;
+				var any:Bool = false;
+				for (i in 1...keys.length) if (keys[i] != null) { any = true; break; }
+				if (!any) _layoutKeys.remove(layoutKey.target);
+			}
+		}
 		if (buffer.elements != null) _gl.deleteBuffer(buffer.elements);
 		_gl.deleteBuffer(buffer.handle);
 	}
@@ -1381,8 +1787,16 @@ class DirectRenderer3D {
 		_normalFailure = null;
 		_iblFailed = false;
 		_iblFailure = null;
+		_outlineFailed = false;
+		_outlineFailure = null;
+		_failedLightmap = null;
+		_lightmapFailure = null;
+		restoreOutlineState();
+		_customFailures.clear();
+		_featureSkips.clear();
+		_featureWarnings.clear();
 		_probeChoices.resize(0);
-		_tangentKeys.clear();
+		_layoutKeys.clear();
 		_probeCacheScene = null;
 		_probeCacheVersion = -1;
 		_probeCacheCount = -1;
@@ -1399,9 +1813,13 @@ class DirectRenderer3D {
 			for (buffer in _resident) releaseGeometry(buffer);
 			_textures.collect(-1);
 			for (program in _programs) if (program != null) program.dispose();
+			for (group in _customPrograms) if (group != null) for (program in group) if (program != null) program.dispose();
+			for (program in _outlinePrograms) if (program != null) program.dispose();
 		}
 		_current = null;
 		_programs.clear();
+		_customPrograms.clear();
+		_outlinePrograms.clear();
 		_bound = null;
 		_resident.resize(0);
 		_buffers.clear();
@@ -1420,6 +1838,11 @@ private typedef GeometryBuffer3D = {
 	var indexSize:Int;
 	var vertexCount:Int;
 	var expanded:Bool;
+	var uv1Offset:Int;
+	var weightsOffset:Int;
+	var colorOffset:Int;
+	var normalOffset:Int;
+	var tangentOffset:Int;
 }
 
 private class ProbeChoice3D {
@@ -1430,9 +1853,11 @@ private class ProbeChoice3D {
 	public function new() {}
 }
 
-private class TangentBufferKey3D {
+private class LayoutBufferKey3D {
 	public var target:{};
-	public function new(target:{}) {
+	public var flags:Int;
+	public function new(target:{}, flags:Int) {
 		this.target = target;
+		this.flags = flags;
 	}
 }

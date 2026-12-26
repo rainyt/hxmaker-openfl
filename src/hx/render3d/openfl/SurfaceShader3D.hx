@@ -15,9 +15,17 @@ class SurfaceShader3D {
 		attribute vec4 aWeights;
 		uniform mat4 uSkin[SKIN_COUNT];
 		#endif
-		#ifdef TEXTURED
+		#if defined(TEXTURED) || defined(UV0_AUX)
 		attribute vec3 aUV;
 		VARYING vec3 vUV;
+		#endif
+		#ifdef UV1
+		attribute vec2 aUV1;
+		VARYING vec2 vUV1;
+		#endif
+		#ifdef VERTEX_COLOR
+		attribute vec4 aVertexColor;
+		VARYING vec4 vVertexColor;
 		#endif
 		#ifndef DEPTH_PASS
 		attribute vec3 aNormal;
@@ -65,8 +73,14 @@ class SurfaceShader3D {
 			p = instanceWorld * p;
 			#endif
 			gl_Position = uMVP * p;
-			#ifdef TEXTURED
+			#if defined(TEXTURED) || defined(UV0_AUX)
 			vUV = aUV;
+			#endif
+			#ifdef UV1
+			vUV1 = aUV1;
+			#endif
+			#ifdef VERTEX_COLOR
+			vVertexColor = aVertexColor;
 			#endif
 			#ifndef DEPTH_PASS
 			vWorld = (uWorld * p).xyz;
@@ -149,6 +163,33 @@ class SurfaceShader3D {
 		VARYING vec4 vColor;
 		VARYING vec4 vSurface;
 		VARYING vec3 vEmission;
+		#if defined(TEXTURED) || defined(UV0_AUX)
+		VARYING vec3 vUV;
+		#endif
+		#ifdef UV1
+		VARYING vec2 vUV1;
+		#endif
+		#ifdef VERTEX_COLOR
+		VARYING vec4 vVertexColor;
+		#endif
+		#ifdef CUSTOM_SHADER
+		uniform vec4 uShaderParams[4];
+		#endif
+		#ifdef LIGHTMAP
+		uniform sampler2D uLightmap;
+		uniform vec4 uLightmapA;
+		uniform vec4 uLightmapB;
+		#endif
+		#ifdef TOON
+		uniform vec4 uToonA;
+		uniform vec4 uToonB;
+		uniform vec4 uToonLight;
+		uniform vec4 uToonShadow;
+		#endif
+		#ifdef RIM
+		uniform vec4 uRimA;
+		uniform vec4 uRimColor;
+		#endif
 		#ifdef NORMAL_MAP
 		VARYING vec4 vTangent;
 		uniform sampler2D uNormalMap;
@@ -171,7 +212,6 @@ class SurfaceShader3D {
 		uniform vec4 uLocal[9];
 		#endif
 		#ifdef TEXTURED
-		VARYING vec3 vUV;
 		#ifdef MULTI_TEXTURE
 		uniform sampler2D uTex0;
 		uniform sampler2D uTex1;
@@ -252,6 +292,19 @@ class SurfaceShader3D {
 			return ((1.0-f)*diffuse*0.31831 + f*distribution*vis)*nl;
 		}
 
+		#ifdef TOON
+		float toonBand(float value) {
+			float bands = clamp(floor(uToonA.x + 0.5), 2.0, 4.0);
+			float sum = 0.0;
+			for (int i = 1; i <= 4; i++) {
+				if (float(i) >= bands) break;
+				float edge = uToonA.y + (1.0 - uToonA.y) * float(i - 1) / (bands - 1.0);
+				sum += smoothstep(edge - uToonA.z, edge + uToonA.z, value) / (bands - 1.0);
+			}
+			return sum;
+		}
+		#endif
+
 		#ifdef IBL
 		vec3 iblRotate(vec3 dir) {
 			return vec3(uIblA.z * dir.x - uIblA.w * dir.z, dir.y, uIblA.w * dir.x + uIblA.z * dir.z);
@@ -272,6 +325,7 @@ class SurfaceShader3D {
 			return vec2(mix(uIblB.z, 1.0 - uIblB.z, u), 0.5 - asin(clamp(dir.y, -1.0, 1.0)) * 0.31830989);
 		}
 		#endif
+		// CUSTOM_FUNCTIONS
 		void main() {
 			vec3 base = vColor.rgb;
 			float alpha = vColor.a;
@@ -279,6 +333,8 @@ class SurfaceShader3D {
 			float rough = vSurface.y;
 			vec3 emission = vEmission;
 			float occlusion = 1.0;
+			vec2 customUV = vec2(0.0);
+			float vertexAlpha = 1.0;
 			#ifdef TEXTURED
 			#ifdef MULTI_TEXTURE
 			if (vUV.z < 0.5) base *= texture2D(uTex0,vUV.xy).rgb;
@@ -305,7 +361,16 @@ class SurfaceShader3D {
 			alpha *= mix(1.0,texel.a,uAlpha.x);
 			#endif
 			#endif
+			#ifdef CUSTOM_SHADER
+			#if defined(TEXTURED) || defined(UV0_AUX)
+			customUV = vUV.xy;
+			#endif
+			#endif
 			vec3 albedo = base*base;
+			#ifdef VERTEX_COLOR
+			albedo *= vVertexColor.rgb;
+			vertexAlpha = vVertexColor.a;
+			#endif
 			vec3 ng = normalize(vNormal);
 			vec3 v = normalize(uEnv[0].xyz - vWorld*(1.0-uEnv[0].w));
 			if (dot(ng,v) < 0.0) ng = -ng;
@@ -323,13 +388,26 @@ class SurfaceShader3D {
 				if (dot(perturbed, perturbed) > 0.000001) n = normalize(perturbed);
 			}
 			#endif
+			#ifdef CUSTOM_SURFACE
+			customSurface(albedo, metal, rough, emission, vWorld, n, v, customUV, uShaderParams[0], uShaderParams[1], uShaderParams[2], uShaderParams[3]);
+			#endif
 			rough = clamp(rough,0.08,1.0);
 			metal = clamp(metal,0.0,1.0);
 			vec3 f0 = mix(vec3(0.04),albedo,metal);
 			vec3 diffuse = albedo*(1.0-metal);
+			#ifdef LIGHTMAP
+			#ifdef UV1
+			vec2 lmUV = vUV1;
+			#else
+			vec2 lmUV = vUV.xy;
+			#endif
+			vec4 lm = texture2D(uLightmap, lmUV * uLightmapA.xy + uLightmapA.zw);
+			vec3 lightmapDiffuse = lm.rgb * lm.rgb * uLightmapB.x;
+			#endif
 			vec3 ambient = mix(uEnv[4].rgb,uEnv[3].rgb,n.y*0.5+0.5);
 			vec3 reflected = mix(uEnv[4].rgb,uEnv[3].rgb,reflect(-v,n).y*0.5+0.5);
-			vec3 ambientLighting = (ambient*diffuse + reflected*f0*(1.0-0.6*rough))*occlusion;
+			vec3 indirectDiffuse = ambient * diffuse;
+			vec3 indirectSpecular = reflected * f0 * (1.0 - 0.6 * rough);
 			#ifdef IBL
 			float iblWeight = 1.0;
 			float probeEnabled = uProbeB.w;
@@ -361,11 +439,50 @@ class SurfaceShader3D {
 					vec3 Fibl = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - dot(n, v), 0.0, 1.0), 5.0);
 					iblSpecular = mix(spec0, spec1, bandMix) * (uIblB.x * uIblA.y) * Fibl;
 				}
-				vec3 iblTerm = (diffuse * iblDiffuse + iblSpecular) * occlusion;
-				ambientLighting = mix(ambientLighting, iblTerm, iblWeight);
+				indirectDiffuse = mix(indirectDiffuse, diffuse * iblDiffuse, iblWeight);
+				indirectSpecular = mix(indirectSpecular, iblSpecular, iblWeight);
 			}
 			#endif
+			#ifdef LIGHTMAP
+			indirectDiffuse = mix(indirectDiffuse, lightmapDiffuse * diffuse, lm.a);
+			#endif
+			vec3 ambientLighting = (indirectDiffuse + indirectSpecular) * occlusion;
 			vec3 c = ambientLighting;
+			#ifdef TOON
+			float toonVis = 1.0;
+			#ifdef SHADOW
+			toonVis *= visibility(max(dot(n,uEnv[1].xyz),0.0));
+			#endif
+			#ifdef CLOUD_SHADOW
+			toonVis *= cloudShadowVisibility();
+			#endif
+			float toonLit = toonBand(max(dot(n,uEnv[1].xyz),0.0)) * toonVis;
+			vec3 toonTint = mix(uToonShadow.rgb, uToonLight.rgb, toonLit);
+			vec3 toonSun = uEnv[2].rgb;
+			c += albedo * toonTint * toonSun * 0.42;
+			vec3 toonH = v + uEnv[1].xyz;
+			toonH *= inversesqrt(max(0.0001, dot(toonH, toonH)));
+			float specCos = max(dot(n, toonH), 0.0);
+			float toonSpec = smoothstep(uToonB.x - uToonA.z, uToonB.x + uToonA.z, specCos * specCos) * toonLit;
+			c += uToonLight.rgb * (toonSpec * uToonA.w) * toonSun * 0.35;
+			#ifdef LOCAL_LIGHTS
+			for (int i=0;i<3;i++) {
+				if (float(i) >= uEnv[5].w) break;
+				vec4 point = uLocal[i*3];
+				vec4 color = uLocal[i*3+1];
+				vec4 cone = uLocal[i*3+2];
+				vec3 delta = point.xyz-vWorld;
+				float dist2 = max(dot(delta,delta),0.0001);
+				float fade = max(0.0,1.0-dist2*point.w);
+				if (fade > 0.0) {
+					vec3 l = delta * inversesqrt(dist2);
+					if (cone.w > -1.5) fade *= smoothstep(cone.w,color.w,dot(-l,cone.xyz));
+					float localLit = toonBand(max(dot(n,l),0.0));
+					c += albedo * uToonLight.rgb * localLit * color.rgb * fade * fade / (1.0 + dist2) * 0.42;
+				}
+			}
+			#endif
+			#else
 			vec3 sun = uEnv[2].rgb;
 			#ifdef SHADOW
 			sun *= visibility(max(dot(n,uEnv[1].xyz),0.0));
@@ -390,10 +507,19 @@ class SurfaceShader3D {
 				}
 			}
 			#endif
+			#endif
+			#ifdef RIM
+			float rimF = pow(clamp(1.0 - max(dot(n,v),0.0), 0.0, 1.0), max(uRimA.y, 0.5));
+			c += uRimColor.rgb * (rimF * uRimA.x);
+			#endif
 			c = mix(albedo,c,vSurface.w) + emission;
+			#ifdef CUSTOM_SHADE
+			c = customShade(c, vWorld, n, v, customUV, albedo, uShaderParams[0], uShaderParams[1], uShaderParams[2], uShaderParams[3]);
+			#endif
 			float fog = clamp((length(uEnv[7].xyz-vWorld)-uEnv[3].w)*uEnv[4].w,0.0,1.0);
 			c = mix(c,uEnv[5].rgb,fog)*uEnv[1].w;
 			if (uEnv[2].w > 0.5) c = (c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14);
+			alpha *= vertexAlpha;
 			gl_FragColor = vec4(sqrt(clamp(c,0.0,1.0))*alpha, alpha);
 		}";
 }
