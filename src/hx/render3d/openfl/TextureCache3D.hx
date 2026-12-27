@@ -33,7 +33,7 @@ class TextureCache3D {
 	public var binds:Int = 0;
 	public var stateQueries:Int = 0;
 	#end
-	
+
 	/** 只在创建时计算 RGBA8 纹理的完整 Mipmap 链。 */
 	private function storage(texture:Texture3D):Float {
 		var w:Int = texture.width, h:Int = texture.height;
