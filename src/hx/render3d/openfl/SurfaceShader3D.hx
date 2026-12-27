@@ -29,7 +29,9 @@ class SurfaceShader3D {
 		#endif
 		#ifndef DEPTH_PASS
 		attribute vec3 aNormal;
+		#ifndef BILLBOARD
 		uniform mat4 uWorld;
+		#endif
 		VARYING vec3 vWorld;
 		VARYING vec3 vNormal;
 		#ifdef NORMAL_MAP
@@ -70,6 +72,14 @@ class SurfaceShader3D {
 			#endif
 			#ifdef INSTANCED
 			mat4 instanceWorld = instanceMatrix();
+			#endif
+			#ifdef BILLBOARD
+			#ifdef INSTANCED
+			p = vec4(cardPosition(aVertex.xy, uWorld * instanceWorld), 1.0);
+			#else
+			p = vec4(cardPosition(aVertex.xy, uWorld), 1.0);
+			#endif
+			#elif defined(INSTANCED)
 			p = instanceWorld * p;
 			#endif
 			gl_Position = uMVP * p;
@@ -83,6 +93,10 @@ class SurfaceShader3D {
 			vVertexColor = aVertexColor;
 			#endif
 			#ifndef DEPTH_PASS
+			#ifdef BILLBOARD
+			vWorld = p.xyz;
+			vNormal = cross(uCardRight, uCardUp);
+			#else
 			vWorld = (uWorld * p).xyz;
 			#ifdef SKIN_COUNT
 			vNormal = transformNormal(mat3(uWorld) * mat3(skin), aNormal);
@@ -90,6 +104,7 @@ class SurfaceShader3D {
 			vNormal = transformNormal(mat3(uWorld) * mat3(instanceWorld), aNormal);
 			#else
 			vNormal = transformNormal(mat3(uWorld), aNormal);
+			#endif
 			#endif
 			#ifdef NORMAL_MAP
 			#ifdef SKIN_COUNT

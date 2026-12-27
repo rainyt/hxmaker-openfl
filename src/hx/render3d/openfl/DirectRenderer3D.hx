@@ -168,6 +168,12 @@ class DirectRenderer3D {
 	private static inline var UV1_BIT:Int = 32768;
 	private static inline var LIGHTMAP_BIT:Int = 65536;
 	private static inline var UV0_AUX_BIT:Int = 131072;
+	private static inline var BILLBOARD_BIT:Int = 262144;
+	private static inline var CARD_WIND_BIT:Int = 524288;
+	private var _cardCamera:Camera3D;
+	private var _billboards:Int = 0;
+	private var _decals:Int = 0;
+	private var _windInstances:Int = 0;
 	private var _pass:Int = BASE;
 	private var _withNormals:Bool = false;
 	private var _vectors:Int;
@@ -473,6 +479,7 @@ class DirectRenderer3D {
 
 	/** 新视图复用同一套提交计数器，主画面的各项统计不包含副视图。 */
 	private function resetMeshCounts():Void {
+		_billboards = _decals = _windInstances = 0;
 		_normalRequested = _normalDraws = 0;
 		_iblExplicitRequested = false;
 		_iblProbeDraws = _iblGlobalDraws = 0;
@@ -513,6 +520,7 @@ class DirectRenderer3D {
 		camera.copyViewProjectionTo(_viewProjection, clockwise ? height / width : width / height, clockwise);
 		_environment = scene.environment;
 		_activeScene = scene;
+		_cardCamera = camera;
 		_warning = null;
 		_probeCursor = 0;
 		var probeState:Int = scene.probeVersion;
@@ -756,6 +764,7 @@ class DirectRenderer3D {
 		scene.stats.record(_calls, _triangles, _resident.length, _bridge.depthBits, _queue.culledCount, _queue.transparent.length, _textures.count, _gpuDraws,
 			_cpuDraws, _queue.visibleCount, _multiBatches, _indexedCalls, _instancedCalls, _hardwareCount, _fallbackCount, _bakedCount);
 		if (_lightDisabled && _environment != null) _warning = "设备未能编译光照程序，已切回基础绘制";
+		scene.stats.recordScenery(_billboards, _decals, _windInstances);
 		if (_views != null) _views.record(scene.stats);
 		scene.stats.recordEffects(_shadowCalls, _skyCalls, _bloomCalls, _cached, bytes, _warning ?? _skyError ?? _skyWarning ?? _bloomError ?? _particleError, _particleCalls, _outlineDraws);
 		var cloudShadowActual:Bool = _skyCalls > 0 && _skyPlan.volumeMode != 0 && _cloudShadowDraws > 0;
@@ -1106,6 +1115,8 @@ class DirectRenderer3D {
 				}
 			}
 		}
+		var mainCamera:Camera3D = _cardCamera;
+		_cardCamera = camera;
 		var mainVP:Matrix3D = _viewProjection;
 		var mainLights:FrameLighting3D = _lighting;
 		var pixelScale:Float = _skyPlan.volumePixelScale;
@@ -1142,6 +1153,7 @@ class DirectRenderer3D {
 		_viewStamp++;
 		_textures.writing = null;
 		_viewProjection = mainVP;
+		_cardCamera = mainCamera;
 		_lighting = mainLights;
 		_skyPlan.volumePixelScale = pixelScale;
 		_drawWidth = _bridge.width;
@@ -1352,6 +1364,15 @@ class DirectRenderer3D {
 		var baseVariant:Int = multi && !depth ? (gpu ? 5 : 4) : (textured ? 1 : 0) + (gpu ? 2 : 0);
 		if (instanced) baseVariant += 128;
 		baseVariant += _pass * 8 + (local ? 32 : 0) + (maps ? 64 : 0) + _meshCloudShadowBit + (normalMap ? 256 : 0) + (useIbl ? 512 : 0);
+		var windStrength:Float = 0;
+		if (mesh.billboard != null && !depth) {
+			baseVariant |= BILLBOARD_BIT;
+			var wind:hx.effect3d.Wind3D = _activeScene.wind;
+			if (wind != null && wind.strength > 0 && mesh.billboard.windResponse > 0) {
+				windStrength = Math.min(0.5, wind.strength * mesh.billboard.windResponse);
+				baseVariant |= CARD_WIND_BIT;
+			}
+		}
 		var variant:Int = 0;
 		// 旧材质命中原程序缓存后直接提交，不访问扩展失败表。
 		var program:MeshProgram3D = !(customOn || toonOn || rimOn || vertexColorOn || lightmapOn) ? _programs.get(baseVariant) : null;
@@ -1372,7 +1393,10 @@ class DirectRenderer3D {
 			var skip:Null<Int> = variant < CUSTOM_BIT ? null : _featureSkips.get(variant);
 			if (skip != null) {
 				noteExtension(skip == LIGHTMAP_BIT ? 3 : skip == TOON_BIT ? 2 : 5, _featureWarnings.get(variant));
-				if (skip == TOON_BIT) toonOn = false;
+				if (skip == CARD_WIND_BIT || skip == BILLBOARD_BIT) {
+					baseVariant &= ~skip;
+					windStrength = 0;
+				} else if (skip == TOON_BIT) toonOn = false;
 				else if (skip == RIM_BIT) rimOn = false;
 				else if (skip == LIGHTMAP_BIT) {
 					lightmapOn = false;
@@ -1389,7 +1413,8 @@ class DirectRenderer3D {
 			if (program != null) break;
 			try {
 				program = new MeshProgram3D(_gl, textured, gpu ? _jointLimit : 0, multi && !depth, _pass, local, maps, instanced,
-					_meshCloudShadowBit != 0, normalMap, useIbl, uv0Aux, uv1On, vertexColorOn, customOn ? shader : null, toonOn, rimOn, lightmapOn);
+					_meshCloudShadowBit != 0, normalMap, useIbl, uv0Aux, uv1On, vertexColorOn, customOn ? shader : null, toonOn, rimOn, lightmapOn,
+					(baseVariant & BILLBOARD_BIT) != 0, windStrength > 0);
 				if (customOn && shader != null) {
 					if (customMap == null) {
 						customMap = [];
@@ -1402,7 +1427,13 @@ class DirectRenderer3D {
 				var skipBit:Int = 0;
 				var kind:Int = 5;
 				var reason:String = null;
-				if (customOn) {
+				if (windStrength > 0) {
+					skipBit = CARD_WIND_BIT;
+					reason = "风动着色程序不可用，面片保持静止。" + Std.string(error);
+				} else if ((baseVariant & BILLBOARD_BIT) != 0) {
+					skipBit = BILLBOARD_BIT;
+					reason = "朝向着色程序不可用，回退普通面片。" + Std.string(error);
+				} else if (customOn) {
 					skipBit = CUSTOM_BIT;
 					kind = 1;
 					reason = "自定义材质着色器不可用，已回退标准 PBR：" + Std.string(error);
@@ -1437,7 +1468,10 @@ class DirectRenderer3D {
 						_featureSkips.set(variant, skipBit);
 						_featureWarnings.set(variant, reason);
 					}
-					if (skipBit == CUSTOM_BIT) customOn = false;
+					if (skipBit == CARD_WIND_BIT || skipBit == BILLBOARD_BIT) {
+						baseVariant &= ~skipBit;
+						windStrength = 0;
+					} else if (skipBit == CUSTOM_BIT) customOn = false;
 					else if (skipBit == TOON_BIT) toonOn = false;
 					else if (skipBit == RIM_BIT) rimOn = false;
 					else if (skipBit == LIGHTMAP_BIT) {
@@ -1521,6 +1555,10 @@ class DirectRenderer3D {
 			_bound = null;
 			_material = null;
 			_bridge.layout(attributes, instanced);
+		}
+		if (program.billboard) {
+			_cardCamera.copyWorldTo(_mvp);
+			program.faceCamera(_mvp.rawData, mesh.billboard.upright, _activeScene.wind, windStrength);
 		}
 		var cpu:Bool = binding != null && !gpu;
 		var baseKey:{} = geometry;
@@ -1645,6 +1683,10 @@ class DirectRenderer3D {
 			_shadowCalls += calls;
 			return;
 		}
+		if (program.billboard) {
+			_billboards += copies;
+			if (windStrength > 0) _windInstances += copies;
+		} else if (mesh.decal) _decals += copies;
 		if (normalMap) _normalDraws += partCount;
 		if (useIbl && iblRes != null) {
 			if (probe != null) _iblProbeDraws += partCount;
@@ -1753,9 +1795,13 @@ class DirectRenderer3D {
 	}
 
 	private inline function setMatrices(program:MeshProgram3D, world:Matrix3D, projection:Matrix3D):Void {
-		_mvp.copyRawDataFrom(world.rawData);
-		_mvp.append(projection);
-		for (i in 0...16) _values[i] = _mvp.rawData[i];
+		if (program.billboard) {
+			for (i in 0...16) _values[i] = projection.rawData[i];
+		} else {
+			_mvp.copyRawDataFrom(world.rawData);
+			_mvp.append(projection);
+			for (i in 0...16) _values[i] = _mvp.rawData[i];
+		}
 		program.matrix(_values, world.rawData);
 	}
 

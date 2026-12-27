@@ -1,6 +1,7 @@
 package hx.render3d.openfl;
 
 import hx.animation3d.Skin3D;
+import hx.effect3d.Wind3D;
 import hx.material3d.Material3D;
 import hx.material3d.MaterialShader3D;
 import StringTools;
@@ -27,6 +28,28 @@ class MeshProgram3D {
 				vec4(aRow0.z,aRow1.z,aRow2.z,0.0),vec4(aRow0.w,aRow1.w,aRow2.w,1.0));
 		}
 	";
+	/** 将实例的锚点移到世界空间后再展开，主镜头和反射镜头各自使用自己的相机基。 */
+	private static inline var BILLBOARD:String = "
+		#define BILLBOARD
+		uniform mat4 uWorld;
+		uniform vec3 uCardRight;
+		uniform vec3 uCardUp;
+		#ifdef CARD_WIND
+		uniform vec4 uCardWind;
+		#endif
+		vec3 cardPosition(vec2 corner, mat4 model) {
+			vec3 anchor = model[3].xyz;
+			float height = length(model[1].xyz);
+			vec3 offset = uCardRight * (corner.x * length(model[0].xyz)) + uCardUp * (corner.y * height);
+			#ifdef CARD_WIND
+			float phase = dot(anchor.xz,vec2(0.81,0.59)) * uCardWind.z - uCardWind.w;
+			float gust = 0.38 + 0.44 * sin(phase) + 0.18 * sin(phase * 2.0 + anchor.z);
+			offset.xz += uCardWind.xy * (gust * corner.y * corner.y * height);
+			#endif
+			return anchor + offset;
+		}
+	";
+
 	private static inline var VERTEX:String = "
 		attribute vec4 aVertex;
 		uniform mat4 uMVP;
@@ -73,8 +96,14 @@ class MeshProgram3D {
 			p = skin * p;
 			#endif
 			#ifdef INSTANCED
-			p = instanceMatrix() * p;
 			vInstanceColor = aInstanceColor;
+			#ifdef BILLBOARD
+			p = vec4(cardPosition(aVertex.xy, uWorld * instanceMatrix()), 1.0);
+			#else
+			p = instanceMatrix() * p;
+			#endif
+			#elif defined(BILLBOARD)
+			p = vec4(cardPosition(aVertex.xy, uWorld), 1.0);
 			#endif
 			gl_Position = uMVP * p;
 		}";
@@ -142,9 +171,16 @@ class MeshProgram3D {
 	private var _depth:Bool;
 	private var _lit:Bool;
 	private var _custom:Bool;
+	public var billboard(default, null):Bool;
+	private var _cardRight:GLUniformLocation;
+	private var _cardUp:GLUniformLocation;
+	private var _cardWind:GLUniformLocation;
+	private var _cardWorld:GLUniformLocation;
+	private var _worldValues:Float32Array;
 
 	public function new(gl:WebGLRenderContext, textured:Bool, joints:Int, multi:Bool = false, pass:Int = 0, local:Bool = false, maps:Bool = false, instanced:Bool = false, cloudShadow:Bool = false, normal:Bool = false, ibl:Bool = false,
-			uv0Aux:Bool = false, uv1:Bool = false, vertexColor:Bool = false, customShader:MaterialShader3D = null, toon:Bool = false, rim:Bool = false, lightmap:Bool = false) {
+			uv0Aux:Bool = false, uv1:Bool = false, vertexColor:Bool = false, customShader:MaterialShader3D = null, toon:Bool = false, rim:Bool = false, lightmap:Bool = false, billboard:Bool = false, wind:Bool = false) {
+		this.billboard = billboard;
 		_gl = gl;
 		_textured = textured;
 		_depth = pass == 3;
@@ -181,7 +217,8 @@ class MeshProgram3D {
 				if (customShader.shadeCode != null) customCode += customShader.shadeCode + "\n";
 				fragmentSource = StringTools.replace(fragmentSource, "// CUSTOM_FUNCTIONS", customCode);
 			}
-			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
+			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "")
+				+ (billboard ? (wind ? "#define CARD_WIND\n" : "") + BILLBOARD : "") + (pass == 0 ? VERTEX : SurfaceShader3D.VERTEX));
 			attach(gl.FRAGMENT_SHADER, prefix + (instanced ? "#define INSTANCED\n" : "") + fragmentSource);
 			gl.bindAttribLocation(_program, 0, "aVertex");
 			var nextAttribute:Int = 1;
@@ -205,6 +242,15 @@ class MeshProgram3D {
 			var linked:Dynamic = gl.getProgramParameter(_program, gl.LINK_STATUS);
 			if (linked == false || linked == 0) throw "三维着色程序链接失败：" + gl.getProgramInfoLog(_program);
 			_matrix = uniform("uMVP");
+			if (billboard) {
+				_cardRight = uniform("uCardRight");
+				_cardUp = uniform("uCardUp");
+				if (wind) _cardWind = uniform("uCardWind");
+				if (!_lit) {
+					_cardWorld = uniform("uWorld");
+					_worldValues = new Float32Array(16);
+				}
+			}
 			if (_lit) _lighting = new SurfaceUniforms3D(gl, uniform, multi, pass == 2, local, maps, cloudShadow && _lit, normal && _lit, ibl && _lit,
 				customShader != null, toon, rim, lightmap);
 			if (multi) {
@@ -245,8 +291,25 @@ class MeshProgram3D {
 		_lastSkin = null;
 	}
 
+	public function faceCamera(m:Array<Float>, upright:Bool, wind:Wind3D, strength:Float):Void {
+		var x:Float = m[0], y:Float = upright ? 0 : m[1], z:Float = m[2];
+		var len:Float = Math.sqrt(x*x + y*y + z*z);
+		if (len < 0.00001) _gl.uniform3f(_cardRight, 1, 0, 0);
+		else _gl.uniform3f(_cardRight, x / len, y / len, z / len);
+		if (upright) _gl.uniform3f(_cardUp, 0, 1, 0);
+		else {
+			len = Math.max(0.00001, Math.sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]));
+			_gl.uniform3f(_cardUp, m[4] / len, m[5] / len, m[6] / len);
+		}
+		if (strength > 0) _gl.uniform4f(_cardWind, wind.x * strength, wind.z * strength, wind.frequency, wind.phase);
+	}
+
 	public inline function matrix(value:Float32Array, world:Array<Float>):Void {
 		if (_lit) _lighting.setWorld(world);
+		else if (billboard) {
+			for (i in 0...16) _worldValues[i] = world[i];
+			_gl.uniformMatrix4fv(_cardWorld, false, _worldValues);
+		}
 		_gl.uniformMatrix4fv(_matrix, false, value);
 	}
 
