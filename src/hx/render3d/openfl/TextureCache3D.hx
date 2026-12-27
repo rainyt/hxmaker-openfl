@@ -10,6 +10,9 @@ import lime.utils.UInt8Array;
 /** 三维独占纹理对象，首次使用时才保存槽位，避免影响无贴图场景。 */
 class TextureCache3D {
 	private var _gl:WebGLRenderContext;
+	public var outputs:ObjectMap<Texture3D, GLTexture>;
+	public var writing:Texture3D;
+	private var _empty:Texture3D;
 	private var _entries:ObjectMap<{}, TextureEntry3D> = new ObjectMap();
 	private var _resident:Array<TextureEntry3D> = [];
 	private var _previous:Array<GLTexture> = [];
@@ -66,6 +69,16 @@ class TextureCache3D {
 	}
 
 	public function bind(texture:Texture3D, frame:Int, slot:Int = 0):Void {
+		if (texture.pixels == null) {
+			var target:GLTexture = outputs == null ? null : outputs.get(texture);
+			if (target != null && writing != texture) {
+				bindRaw(target, slot);
+				return;
+			}
+			// 未写入或正在写入的目标不能同时作为采样器，避免帧缓冲反馈。
+			if (_empty == null) _empty = new Texture3D(1, 1, haxe.io.Bytes.ofHex("000000ff"));
+			texture = _empty;
+		}
 		if ((_mask & (1 << slot)) != 0 && _bound[slot] == texture) return;
 		activate(slot);
 		bindSource(texture, frame, slot);

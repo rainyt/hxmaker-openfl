@@ -99,6 +99,9 @@ class MainRender3DDisplay extends Sprite {
 
 	private function onContextLost():Void {
 		_lost = true;
+		#if lime_webgl
+		if (_renderer != null) _renderer.contextLost();
+		#end
 		// 丢失的设备句柄不能在新上下文中删除。
 		_renderer = null;
 		scene.stats.reset();

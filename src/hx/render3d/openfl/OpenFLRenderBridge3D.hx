@@ -12,6 +12,7 @@ import openfl.display3D._internal.Context3DState;
 
 /** 只在主舞台回调中使用。集中处理 OpenFL 的状态缓存和原生绑定。 */
 @:access(openfl.display.OpenGLRenderer)
+@:access(openfl.display.Shader)
 @:access(openfl.display3D.Context3D)
 @:access(openfl.display3D._internal.Context3DState)
 class OpenFLRenderBridge3D {
@@ -113,14 +114,15 @@ class OpenFLRenderBridge3D {
 
 	/** 透明队列使用预乘颜色，保留不透明深度测试并停止写深度。 */
 	public function beginTransparent():Void {
-		if (_transparent) return;
-		var state:Context3DState = _context.__state;
-		_srcRGB = state.blendSourceRGBFactor;
-		_dstRGB = state.blendDestinationRGBFactor;
-		_srcAlpha = state.blendSourceAlphaFactor;
-		_dstAlpha = state.blendDestinationAlphaFactor;
-		_equation = _context.__contextState.__glBlendEquation;
-		_transparent = true;
+		if (!_transparent) {
+			var state:Context3DState = _context.__state;
+			_srcRGB = state.blendSourceRGBFactor;
+			_dstRGB = state.blendDestinationRGBFactor;
+			_srcAlpha = state.blendSourceAlphaFactor;
+			_dstAlpha = state.blendDestinationAlphaFactor;
+			_equation = _context.__contextState.__glBlendEquation;
+			_transparent = true;
+		}
 		_context.setDepthTest(false, LESS);
 		_context.__flushGLDepth();
 		_context.__setGLBlend(true);
@@ -165,6 +167,14 @@ class OpenFLRenderBridge3D {
 		_offscreen = false;
 	}
 
+	/** 结束副视图后恢复主画面不透明阶段，保持此前捕获的二维混合状态。 */
+	public function resumeOpaque():Void {
+		_context.__setGLBlend(false);
+		_context.__setGLDepthTest(true);
+		_context.setDepthTest(true, LESS);
+		_context.__flushGLDepth();
+	}
+
 	public function sky(enabled:Bool):Void {
 		_context.setDepthTest(!enabled, enabled ? LESS_EQUAL : LESS);
 		_context.__flushGLDepth();
@@ -177,13 +187,9 @@ class OpenFLRenderBridge3D {
 	}
 
 	public function post(additive:Bool):Void {
-		beginTransparent();
+		if (additive) this.additive();
+		else _context.__setGLBlend(false);
 		_context.__setGLDepthTest(false);
-		_context.__setGLBlend(additive);
-		if (additive) {
-			_context.setBlendFactors(ONE, ONE);
-			_context.__flushGLBlend();
-		}
 	}
 
 	public function restore():Void {
@@ -209,6 +215,27 @@ class OpenFLRenderBridge3D {
 		_context.__setGLBlend(_blend);
 		// OpenFL 在回调返回后统一调用 setViewport。
 	}
+
+	#if lime_webgl
+	/** OpenFL 9.2 的默认二维着色器会跨渲染器复用。只让旧上下文的程序失效，保留参数和已有批次引用。 */
+	public function contextLost():Void {
+		invalidateShader(_renderer.__defaultDisplayShader);
+		invalidateShader(_renderer.__defaultGraphicsShader);
+		invalidateShader(_renderer.__maskShader);
+		invalidateShader(hx.core.Render.defaultShader);
+		invalidateShader(hx.core.Render.defaultFastShader);
+		invalidateShader(hx.core.Render.defaultUnSmoothingShader);
+		invalidateShader(hx.core.Render.defaultUnSmootingFastShader);
+	}
+
+	private function invalidateShader(shader:openfl.display.Shader):Void {
+		if (shader == null || shader.__context != _context) return;
+		// 上下文已丢失，不能对旧句柄发起 GL 调用。下一次绑定由新渲染器重新初始化。
+		shader.__context = null;
+		shader.program = null;
+		shader.glProgram = null;
+	}
+	#end
 
 	/** 只读取构造时已探测的结果，不查询设备。 */
 	public inline function hasVao():Bool return _input.hasVao();

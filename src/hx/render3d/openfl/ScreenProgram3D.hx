@@ -13,9 +13,11 @@ class ScreenProgram3D {
 	public var horizon:GLUniformLocation;
 	public var settings:GLUniformLocation;
 	public var tint:GLUniformLocation;
+	public var lens:GLUniformLocation;
+	public var depth:GLUniformLocation;
 	private var _gl:WebGLRenderContext;
 
-	public function new(gl:WebGLRenderContext, vertex:String, fragment:String) {
+	public function new(gl:WebGLRenderContext, vertex:String, fragment:String, focus:Bool = false) {
 		_gl = gl;
 		program = gl.createProgram();
 		if (program == null) throw "效果程序创建失败";
@@ -32,6 +34,10 @@ class ScreenProgram3D {
 			horizon = gl.getUniformLocation(program, "uHorizon");
 			tint = gl.getUniformLocation(program, "uSkyTint");
 			settings = gl.getUniformLocation(program, "uSettings");
+			if (focus) {
+				lens = gl.getUniformLocation(program, "uLens");
+				depth = gl.getUniformLocation(program, "uDepth");
+			}
 		} catch (error:Dynamic) {
 			gl.deleteProgram(program);
 			throw error;
