@@ -2,6 +2,7 @@ package hx.shader;
 
 import lime.graphics.opengl.GLProgram;
 import openfl.Lib;
+import hx.render3d.openfl.ShaderSource3D;
 import lime.graphics.WebGLRenderContext;
 import openfl.display.OpenGLRenderer;
 
@@ -31,7 +32,7 @@ class NativeShader {
 		__gl = gl;
 		// 编译顶点着色器
 		var vertexShader = __gl.createShader(__gl.VERTEX_SHADER);
-		__gl.shaderSource(vertexShader, __vertexSource);
+		__gl.shaderSource(vertexShader, ShaderSource3D.stripComments(__vertexSource));
 		__gl.compileShader(vertexShader);
 		if (__gl.getShaderParameter(vertexShader, __gl.COMPILE_STATUS) == 0) {
 			var message = "Error compiling vertex shader";
@@ -41,7 +42,7 @@ class NativeShader {
 		}
 		// 编译片段着色器
 		var fragmentShader = __gl.createShader(__gl.FRAGMENT_SHADER);
-		__gl.shaderSource(fragmentShader, __fragmentSource);
+		__gl.shaderSource(fragmentShader, ShaderSource3D.stripComments(__fragmentSource));
 		__gl.compileShader(fragmentShader);
 		if (__gl.getShaderParameter(fragmentShader, __gl.COMPILE_STATUS) == 0) {
 			var message = "Error compiling fragment shader";

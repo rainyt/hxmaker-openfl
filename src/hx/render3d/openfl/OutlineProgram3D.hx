@@ -115,7 +115,7 @@ class OutlineProgram3D {
 		var shader:GLShader = _gl.createShader(type);
 		if (shader == null) throw "无法创建描边着色器";
 		try {
-			_gl.shaderSource(shader, source);
+			_gl.shaderSource(shader, ShaderSource3D.stripComments(source));
 			_gl.compileShader(shader);
 			var compiled:Dynamic = _gl.getShaderParameter(shader, _gl.COMPILE_STATUS);
 			if (compiled == false || compiled == 0) throw "描边着色器编译失败：" + _gl.getShaderInfoLog(shader);

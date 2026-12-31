@@ -47,7 +47,7 @@ class ScreenProgram3D {
 	private function attach(type:Int, source:String):Void {
 		var shader:GLShader = _gl.createShader(type);
 		if (shader == null) throw "效果着色器创建失败";
-		_gl.shaderSource(shader, source);
+		_gl.shaderSource(shader, ShaderSource3D.stripComments(source));
 		_gl.compileShader(shader);
 		var compiled:Dynamic = _gl.getShaderParameter(shader, _gl.COMPILE_STATUS);
 		if (compiled == false || compiled == 0) {
