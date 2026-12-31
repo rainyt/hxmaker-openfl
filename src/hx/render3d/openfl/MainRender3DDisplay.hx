@@ -7,6 +7,10 @@ import openfl.display.OpenGLRenderer;
 import openfl.display.Sprite;
 import openfl.display.Stage;
 import openfl.events.RenderEvent;
+#if hxmaker_3d
+import haxe.Timer;
+import hx.utils.ContextStats;
+#end
 
 /** 永久位于二维批次容器之前。仅在主舞台的实际绘制回调中访问显卡。 */
 @:access(openfl.display.Stage)
@@ -70,8 +74,11 @@ class MainRender3DDisplay extends Sprite {
 		if (_lost || _failed || scene.isDisposed || event.renderer != _owner.__renderer) return;
 		var renderer:OpenGLRenderer = cast event.renderer;
 		if (renderer == null || renderer.gl == null || GlCompat3D.isContextLost(renderer.gl)) return;
-		#if hxmaker_3d_profile
+		#if (hxmaker_3d || hxmaker_3d_profile)
 		var previous:Int = scene.stats.frames;
+		#end
+		#if hxmaker_3d
+		var renderStart:Float = Timer.stamp();
 		#end
 		try {
 			if (_renderer == null) _renderer = new DirectRenderer3D(renderer);
@@ -80,9 +87,15 @@ class MainRender3DDisplay extends Sprite {
 			fail(Std.string(error));
 			return;
 		}
+		#if (hxmaker_3d || hxmaker_3d_profile)
+		if (previous == scene.stats.frames) return;
+		#end
+		#if hxmaker_3d
+		ContextStats.statsCpuRender3D(Timer.stamp() - renderStart);
+		#end
 		#if hxmaker_3d_profile
 		var profile:hx.render3d.RenderProfile3D = scene.stats.profile;
-		if (previous != scene.stats.frames && profile.onFrame != null) profile.onFrame(profile);
+		if (profile.onFrame != null) profile.onFrame(profile);
 		#end
 	}
 
@@ -109,6 +122,12 @@ class MainRender3DDisplay extends Sprite {
 
 	private function onContextRestored(context:RenderContext):Void {
 		_renderer = null;
+		#if lime_webgl
+		if (_lost && hx.core.Hxmaker.engine != null) {
+			var overlay:hx.core.Render = cast hx.core.Hxmaker.engine.renderer;
+			overlay.restoreOverlay();
+		}
+		#end
 		_lost = _failed = false;
 		invalidate();
 	}

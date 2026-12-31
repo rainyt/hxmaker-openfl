@@ -432,6 +432,22 @@ class Render implements IRender {
 		}
 	}
 
+	#if (hxmaker_3d && lime_webgl)
+	/** 旧批次的 Graphics 仍持有原上下文的顶点和索引缓冲。拆离后整池丢弃。 */
+	@:allow(hx.render3d.openfl.MainRender3DDisplay)
+	private function restoreOverlay():Void {
+		if (cacheAsBitmap && __cacheBitmap != null) {
+			// 清屏前丢弃仍使用旧帧缓冲的整屏位图。
+			__cacheBitmap.bitmapData = null;
+			this.cacheAsBitmap = true;
+		}
+		clear();
+		__pool.clear();
+		TextFieldRender.restoreAtlas();
+		for (layer in Hxmaker.engine.stages) layer.invalidate();
+	}
+	#end
+
 	/**
 	 * 创建图片缓存数据
 	 * @param index 

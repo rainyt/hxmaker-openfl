@@ -156,6 +156,7 @@ class Engine extends EventDispatcher implements IEngine #if hxmaker_3d implement
 			if (_main3D != null) {
 				_main3D.dispose();
 				_main3D = null;
+				ContextStats.renderStats3D = null;
 			}
 			return;
 		}
@@ -165,6 +166,7 @@ class Engine extends EventDispatcher implements IEngine #if hxmaker_3d implement
 			__stageSprite.addChildAt(_main3D, 0);
 		}
 		_main3D.bind(scene, camera, __needRotate);
+		ContextStats.renderStats3D = scene.stats;
 	}
 	#end
 

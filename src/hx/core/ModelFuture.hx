@@ -69,6 +69,18 @@ class ModelFuture extends Future<ModelAsset, String> {
 				try {
 					if (image == null) throw "GLB 内嵌图片解码失败";
 					var pixels:Bytes = image.getPixels(new Rectangle(0, 0, image.width, image.height), RGBA32);
+					#if (js && html5 && zygameui)
+					// 宿主可禁用 Lime 的画布转换。仅在解码后的图片没有像素副本时读取原图。
+					if (pixels == null && image.buffer != null && image.buffer.src != null) {
+						var canvas:js.html.CanvasElement = js.Browser.document.createCanvasElement();
+						canvas.width = image.width;
+						canvas.height = image.height;
+						var context:js.html.CanvasRenderingContext2D = canvas.getContext2d();
+						context.drawImage(image.buffer.src, 0, 0);
+						pixels = Bytes.ofData(context.getImageData(0, 0, image.width, image.height).data.buffer);
+						canvas.width = canvas.height = 0;
+					}
+					#end
 					for (index in slots) {
 						var sampler:hx.formats.gltf.GltfData.GltfTextureData = data.textures[index];
 						textures[index] = new Texture3D(image.width, image.height, pixels, sampler.wrapU, sampler.wrapV, sampler.smoothing, sampler.minFilter);

@@ -535,6 +535,9 @@ class SurfaceShader3D {
 			c = mix(c,uEnv[5].rgb,fog)*uEnv[1].w;
 			if (uEnv[2].w > 0.5) c = (c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14);
 			alpha *= vertexAlpha;
+			#ifdef CUSTOM_ALPHA
+			alpha *= clamp(customAlpha(c, vWorld, n, v, customUV, albedo, uShaderParams[0], uShaderParams[1], uShaderParams[2], uShaderParams[3]), 0.0, 1.0);
+			#endif
 			gl_FragColor = vec4(sqrt(clamp(c,0.0,1.0))*alpha, alpha);
 		}";
 }

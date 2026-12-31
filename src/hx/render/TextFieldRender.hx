@@ -22,6 +22,15 @@ class TextFieldRender {
 	 */
 	private static var __contextBitmapData:TextFieldContextBitmapData;
 
+	#if (hxmaker_3d && lime_webgl)
+	@:allow(hx.core.Render)
+	private static function restoreAtlas():Void {
+		if (__contextBitmapData == null) return;
+		__contextBitmapData.dropLostPages();
+		TextFieldQueue.invalidateAll();
+	}
+	#end
+
 	/**
 	 * 获得文本渲染纹理
 	 * @return TextFieldContextBitmapData

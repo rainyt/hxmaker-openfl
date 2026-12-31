@@ -204,6 +204,7 @@ class MeshProgram3D {
 			prefix += "#define CUSTOM_SHADER\n";
 			if (customShader.surfaceCode != null) prefix += "#define CUSTOM_SURFACE\n";
 			if (customShader.shadeCode != null) prefix += "#define CUSTOM_SHADE\n";
+			if (customShader.alphaCode != null) prefix += "#define CUSTOM_ALPHA\n";
 		}
 		if (toon && _lit) prefix += "#define TOON\n";
 		if (rim && _lit) prefix += "#define RIM\n";
@@ -215,6 +216,7 @@ class MeshProgram3D {
 				customCode = "";
 				if (customShader.surfaceCode != null) customCode += customShader.surfaceCode + "\n";
 				if (customShader.shadeCode != null) customCode += customShader.shadeCode + "\n";
+				if (customShader.alphaCode != null) customCode += customShader.alphaCode + "\n";
 				fragmentSource = StringTools.replace(fragmentSource, "// CUSTOM_FUNCTIONS", customCode);
 			}
 			attach(gl.VERTEX_SHADER, prefix + (joints > 0 ? "#define SKIN_COUNT " + joints + "\n" : "") + (instanced ? INSTANCE : "")

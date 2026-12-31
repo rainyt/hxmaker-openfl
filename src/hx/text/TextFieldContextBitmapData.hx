@@ -29,6 +29,17 @@ class TextFieldContextBitmapData {
 	 */
 	private var __atlasList:Array<TextFieldAtlas> = [];
 
+	#if (hxmaker_3d && lime_webgl)
+	/** 保留自定义图集尺寸和字体配置。丢失的上下文不可再用于释放旧句柄。 */
+	@:allow(hx.render.TextFieldRender)
+	private function dropLostPages():Void {
+		__atlasList.resize(0);
+		__charsMap.clear();
+		__textField = new TextField();
+		version++;
+	}
+	#end
+
 	/**
 	 * 图集字形管理
 	 */
