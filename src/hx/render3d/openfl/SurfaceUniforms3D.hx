@@ -1,6 +1,7 @@
 package hx.render3d.openfl;
 
 import hx.material3d.Material3D;
+import hx.material3d.MaterialShader3D;
 import hx.material3d.Texture3D;
 import hx.light.EnvironmentIBL3D;
 import hx.light.ReflectionProbe3D;
@@ -42,8 +43,8 @@ class SurfaceUniforms3D {
 	private var _toon:Bool;
 	private var _rim:Bool;
 	private var _lightmap:Bool;
-	private var _shaderParams:GLUniformLocation;
-	private var _paramValues:Float32Array;
+	/** 每个参数槽单独定位并上传，避免驱动裁掉未用到的高位槽位后整段上传越界。 */
+	private var _shaderParams:Array<GLUniformLocation>;
 	private var _toonA:GLUniformLocation;
 	private var _toonB:GLUniformLocation;
 	private var _toonLight:GLUniformLocation;
@@ -108,13 +109,17 @@ class SurfaceUniforms3D {
 			_probeB = uniform("uProbeB");
 		}
 		if (custom) {
-			_shaderParams = uniform("uShaderParams[0]");
-			#if lime_webgl
-			_custom = _shaderParams != null;
-			#else
-			_custom = _shaderParams >= 0;
-			#end
-			if (_custom) _paramValues = new Float32Array(16);
+			_custom = false;
+			_shaderParams = [];
+			for (i in 0...MaterialShader3D.MAX_PARAMS) {
+				var location:GLUniformLocation = uniform("uShaderParams[" + i + "]");
+				_shaderParams.push(location);
+				#if lime_webgl
+				if (location != null) _custom = true;
+				#else
+				if (location >= 0) _custom = true;
+				#end
+			}
 		}
 		if (toon || rim) _colorScratch = new Float32Array(4);
 		if (toon) {
@@ -202,13 +207,7 @@ class SurfaceUniforms3D {
 	public function material(m:Material3D, textures:TextureCache3D, frame:Int, lightmapSlot:Int = -1):Void {
 		pack(m, 0);
 		send();
-		if (_custom) {
-			for (i in 0...16) {
-				var value:Float = i < m.shaderParams.length ? m.shaderParams[i] : 0.0;
-				_paramValues[i] = Math.isFinite(value) ? value : 0.0;
-			}
-			_gl.uniform4fv(_shaderParams, _paramValues);
-		}
+		if (_custom) sendParams(m);
 		if (_toon || _rim) sendStyle(m);
 		if (_lightmap) {
 			if (m.lightmapTexture != null && lightmapSlot >= 0) {
@@ -248,6 +247,26 @@ class SurfaceUniforms3D {
 			_gl.uniform1f(_normalScale, Math.max(-4, Math.min(4, scale)));
 		} else if (_normal) _gl.uniform1f(_normalScale, 0);
 		_gl.uniform4f(_mask, m.texture == null ? 0 : 1, mr == null ? 0 : 1, ao == null ? 0 : m.occlusionStrength, glow == null ? 0 : 1);
+	}
+
+	/** 按槽位上传自定义参数；着色器未引用的槽位位置为空时跳过。 */
+	private function sendParams(m:Material3D):Void {
+		var values:Array<Float> = m.shaderParams;
+		var count:Int = values == null ? 0 : values.length;
+		for (i in 0..._shaderParams.length) {
+			var location:GLUniformLocation = _shaderParams[i];
+			#if lime_webgl
+			if (location == null) continue;
+			#else
+			if (location < 0) continue;
+			#end
+			var base:Int = i * 4;
+			var x:Float = base < count ? values[base] : 0.0;
+			var y:Float = base + 1 < count ? values[base + 1] : 0.0;
+			var z:Float = base + 2 < count ? values[base + 2] : 0.0;
+			var w:Float = base + 3 < count ? values[base + 3] : 0.0;
+			_gl.uniform4f(location, Math.isFinite(x) ? x : 0.0, Math.isFinite(y) ? y : 0.0, Math.isFinite(z) ? z : 0.0, Math.isFinite(w) ? w : 0.0);
+		}
 	}
 
 	private static inline function finiteOr(value:Float, fallback:Float, min:Float, max:Float):Float {
