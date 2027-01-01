@@ -188,7 +188,8 @@ class SurfaceShader3D {
 		VARYING vec4 vVertexColor;
 		#endif
 		#ifdef CUSTOM_SHADER
-		uniform vec4 uShaderParams[4];
+		// 前 4 个槽位按旧签名传给 customSurface/customShade/customAlpha，其余供自定义代码直接读取。
+		uniform vec4 uShaderParams[8];
 		#endif
 		#ifdef LIGHTMAP
 		uniform sampler2D uLightmap;
